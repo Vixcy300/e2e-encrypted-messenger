@@ -9,6 +9,9 @@
 </p>
 
 <p align="center">
+  <a href="https://crypto-secure-vault.vercel.app/login">
+    <img src="https://img.shields.io/badge/Live_Demo-Launch_App-00C853?style=for-the-badge&logo=vercel&logoColor=white" alt="Live Demo">
+  </a>
   <a href="https://github.com/Vixcy300">
     <img src="https://img.shields.io/badge/Author-Vignesh-00D9FF?style=for-the-badge&logo=github&logoColor=white" alt="Author">
   </a>
