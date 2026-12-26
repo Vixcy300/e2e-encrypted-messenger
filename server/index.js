@@ -50,23 +50,43 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false,
 }));
 
+// Production CORS allowlist via ALLOWED_ORIGINS (comma-separated)
+const allowedOrigins = new Set(
+  (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+
 // Dynamic CORS for local network - accepts any local IP
 const isLocalNetwork = (origin) => {
   if (!origin) return false;
-  const url = new URL(origin);
-  const hostname = url.hostname;
-  // Allow localhost, 127.x.x.x, 10.x.x.x, 172.16-31.x.x, 192.168.x.x
-  return hostname === 'localhost' ||
-         hostname === '127.0.0.1' ||
-         hostname.startsWith('10.') ||
-         hostname.startsWith('192.168.') ||
-         /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname);
+  try {
+    const url = new URL(origin);
+    const hostname = url.hostname;
+    // Allow localhost, 127.x.x.x, 10.x.x.x, 172.16-31.x.x, 192.168.x.x
+    return (
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname.startsWith('10.') ||
+      hostname.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname)
+    );
+  } catch {
+    return false;
+  }
+};
+
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true; // Mobile apps, curl, health checks
+  const normalized = origin.replace(/\/+$/, '');
+  if (allowedOrigins.has(normalized)) return true;
+  return isLocalNetwork(normalized);
 };
 
 app.use(cors({
   origin: (origin, callback) => {
-    // Allow requests with no origin (mobile apps, curl, etc) or local network IPs
-    if (!origin || isLocalNetwork(origin)) {
+    if (isAllowedOrigin(origin)) {
       callback(null, true);
     } else {
       callback(new Error('Not allowed by CORS'));
@@ -99,12 +119,7 @@ const httpServer = createServer(app);
 const io = new Server(httpServer, {
   cors: {
     origin: (origin, callback) => {
-      // Allow all local network origins for offline/hotspot use
-      if (!origin || isLocalNetwork(origin)) {
-        callback(null, true);
-      } else {
-        callback(null, false);
-      }
+      callback(null, isAllowedOrigin(origin));
     },
     methods: ['GET', 'POST'],
     credentials: true,
