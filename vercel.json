@@ -3,9 +3,5 @@
   "devCommand": "npm run dev",
   "installCommand": "npm install",
   "framework": "nextjs",
-  "outputDirectory": ".next",
-  "env": {
-    "NEXT_PUBLIC_SIGNALING_SERVER": "@signaling_server_url",
-    "NEXT_PUBLIC_APP_URL": "@app_url"
-  }
+  "outputDirectory": ".next"
 }
