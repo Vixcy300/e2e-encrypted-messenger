@@ -1,373 +1,480 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { useStore } from '@/lib/store';
 import { CryptoService } from '@/lib/crypto';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { MessageList } from '@/components/message-list';
 import { FileTransfer } from '@/components/file-transfer';
-import { 
-  Send, Paperclip, MessageSquare, FolderOpen, Settings, X, 
-  Monitor, Mic, MicOff, Video, VideoOff, Phone, PhoneOff,
-  Smile, MoreVertical, Search, Volume2, ArrowLeft, LogOut, User
+import {
+  Send, Paperclip, MessageSquare, FolderOpen, Settings, X,
+  Monitor, ArrowLeft, LogOut, ShieldCheck, Copy, Check, Lock, AlertTriangle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import toast from 'react-hot-toast';
-import { formatFileSize, debounce } from '@/lib/utils';
+import { debounce } from '@/lib/utils';
 
-export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboard?: () => void, onLogout?: () => void }) {
+const ALLOWED_FILE_TYPES = [
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'application/pdf',
+  'text/plain',
+];
+const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
+const CHUNK_SIZE = 128 * 1024; // 128KB plaintext chunk before AES-GCM + base64
+
+export function ChatInterface({
+  onBackToDashboard,
+  onLogout,
+}: {
+  onBackToDashboard?: () => void;
+  onLogout?: () => void;
+}) {
   const [message, setMessage] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [isVideoEnabled, setIsVideoEnabled] = useState(false);
-  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [copiedFingerprint, setCopiedFingerprint] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const screenIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const screenCanvasRef = useRef<HTMLCanvasElement>(null);
+
   const {
     activeTab,
     setActiveTab,
     p2pConnection,
     addMessage,
+    updateMessageStatus,
     addFile,
     updateFileStatus,
     updateFileProgress,
+    updateFileMeta,
     setFileBlob,
     messages,
     files,
     isRemoteTyping,
+    setRemoteTyping,
     screenFrameData,
     setScreenFrameData,
     socket,
     roomCode,
-    peerId,
-    remotePeerId,
-    updateMessageEncryption,
-    relayEncryptionKey, // Add relay encryption key from store
+    roomName,
+    relayEncryptionKey,
+    keyFingerprint,
+    keyExchangeState,
+    transportMode,
+    relayLatencyMs,
   } = useStore();
 
   const sendTypingIndicator = useRef(
-    debounce((isTyping: boolean) => {
-      p2pConnection?.sendTyping(isTyping);
+    debounce((isTyping: boolean, sock: any, code: string, p2p: any) => {
+      if (p2p?.isConnected()) {
+        p2p.sendTyping(isTyping);
+      } else if (sock && code) {
+        sock.emit('typing', { roomCode: code, isTyping });
+      }
     }, 300)
   ).current;
 
   useEffect(() => {
-    if (message.length > 0) {
-      sendTypingIndicator(true);
-    } else {
-      sendTypingIndicator(false);
-    }
-  }, [message, sendTypingIndicator]);
+    if (!socket || !roomCode) return;
+    sendTypingIndicator(message.length > 0, socket, roomCode, p2pConnection);
+  }, [message, socket, roomCode, p2pConnection, sendTypingIndicator]);
 
-  // Listen for relayed messages from signaling server (fallback when P2P fails)
+  // Listen for E2E encrypted relay messages, ACKs, typing, files, and screen frames
   useEffect(() => {
     if (!socket || !roomCode) return;
 
-    const handleRelayedMessage = async ({ message: relayedMsg, encrypted, iv }: any) => {
-      console.log('[ChatInterface] Received relayed message:', relayedMsg);
-      console.log('[ChatInterface] Encrypted:', encrypted, 'IV:', iv ? 'present' : 'missing');
-      console.log('[ChatInterface] Relay key available:', !!relayEncryptionKey, 'P2P key available:', !!p2pConnection?.encryptionKey);
-      
-      let decryptedContent = relayedMsg.content;
-      let isEncrypted = false;
-      
-      // ALWAYS try to decrypt with relay encryption key or P2P key
-      const encryptionKey = relayEncryptionKey || p2pConnection?.encryptionKey;
-      
-      if (encrypted && iv && encryptionKey) {
-        try {
-          const ivBuffer = CryptoService.base64ToArrayBuffer(iv);
-          const encryptedBuffer = CryptoService.base64ToArrayBuffer(relayedMsg.content);
-          const decryptedBuffer = await CryptoService.decrypt(
-            encryptedBuffer,
-            encryptionKey,
-            new Uint8Array(ivBuffer)
-          );
-          decryptedContent = new TextDecoder().decode(decryptedBuffer);
-          isEncrypted = true;
-          console.log('[ChatInterface] ✅ Message decrypted successfully');
-        } catch (error) {
-          console.error('[ChatInterface] Decryption failed:', error);
-          decryptedContent = '[Encrypted message - decryption failed]';
-        }
-      } else if (encrypted) {
-        console.warn('[ChatInterface] ⚠️ Message is encrypted but no decryption key available!');
-        console.warn('[ChatInterface] Debug - encrypted:', encrypted, 'iv:', !!iv, 'key:', !!encryptionKey);
-        decryptedContent = '[Encrypted message - no key available]';
+    const incomingFiles = new Map<
+      string,
+      {
+        chunks: Array<{ data: string; iv: string } | undefined>;
+        metadata: { name: string; size: number; type: string; totalChunks: number; hash?: string };
+        receivedChunks: number;
       }
-      
-      addMessage({
-        id: relayedMsg.id || CryptoService.generateId(16),
-        content: decryptedContent,
-        sender: 'remote',
-        timestamp: relayedMsg.timestamp,
-        status: 'delivered',
-        encrypted: isEncrypted || encrypted, // Show lock if encrypted or encryption attempted
-      });
-    };
+    >();
 
-    socket.on('relay-message', handleRelayedMessage);
-
-    return () => {
-      socket.off('relay-message', handleRelayedMessage);
-    };
-  }, [socket, roomCode, addMessage, peerId, remotePeerId, p2pConnection, relayEncryptionKey]);
-
-  // Listen for screen share events and file transfers via relay
-  useEffect(() => {
-    if (!socket) return;
-
-    // File transfer state
-    const fileChunks = new Map<string, { chunks: string[], metadata: any, receivedChunks: number }>();
-
-    socket.on('screen-frame', ({ frame }: any) => {
-      setScreenFrameData(frame.split(',')[1]);
-    });
-
-    socket.on('screen-share-start', () => {
-      toast('Remote user started screen sharing');
-      setActiveTab('screen');
-    });
-
-    socket.on('screen-share-stop', () => {
-      toast('Remote user stopped screen sharing');
-      setScreenFrameData(null);
-    });
-
-    // Listen for file transfer start
-    socket.on('relay-file-start', ({ fileId, name, size, type, totalChunks }: any) => {
-      console.log('[File-Receive] Starting file receive:', name, size, 'bytes');
-      
-      fileChunks.set(fileId, {
-        chunks: new Array(totalChunks),
-        metadata: { name, size, type, totalChunks },
-        receivedChunks: 0,
-      });
-      
-      addFile({
-        id: fileId,
-        name,
-        size,
-        type,
-        status: 'transferring',
-        progress: 0,
-        direction: 'receiving',
-        timestamp: Date.now(),
-      });
-      
-      toast(`Receiving ${name}...`);
-    });
-
-    // Listen for file chunks
-    socket.on('relay-file-chunk', ({ fileId, chunkIndex, data }: any) => {
-      console.log(`[File-Receive] Chunk ${chunkIndex} received for file ${fileId}`);
-      const transfer = fileChunks.get(fileId);
-      if (!transfer) {
-        console.warn(`[File-Receive] No transfer found for ${fileId}`);
+    const handleRelayedMessage = async ({ message: relayedMsg, encrypted, iv }: any) => {
+      if (!encrypted || !iv || !relayEncryptionKey) {
+        addMessage({
+          id: relayedMsg?.id || CryptoService.generateId(16),
+          content: encrypted
+            ? '[Encrypted message — session key unavailable]'
+            : '[Rejected unencrypted message]',
+          sender: 'remote',
+          timestamp: relayedMsg?.timestamp || Date.now(),
+          status: 'delivered',
+          encrypted: false,
+          decryptionError: true,
+        });
         return;
       }
-      
-      transfer.chunks[chunkIndex] = data;
+
+      try {
+        const msgId = relayedMsg.id || CryptoService.generateId(16);
+        const aad = `${roomCode}:msg:${msgId}`;
+        const decryptedContent = await CryptoService.decryptText(
+          relayedMsg.content,
+          relayEncryptionKey,
+          iv,
+          aad
+        );
+
+        addMessage({
+          id: msgId,
+          content: decryptedContent,
+          sender: 'remote',
+          timestamp: relayedMsg.timestamp || Date.now(),
+          status: 'delivered',
+          encrypted: true,
+        });
+
+        socket.emit('message-ack', {
+          roomCode,
+          messageId: msgId,
+          status: 'delivered',
+        });
+      } catch (error) {
+        console.error('[E2E] Message decryption/auth failed:', error);
+        addMessage({
+          id: relayedMsg?.id || CryptoService.generateId(16),
+          content: '[Failed to decrypt — ciphertext tampered or key mismatch]',
+          sender: 'remote',
+          timestamp: relayedMsg?.timestamp || Date.now(),
+          status: 'delivered',
+          encrypted: false,
+          decryptionError: true,
+        });
+      }
+    };
+
+    const handleMessageSent = ({ messageId }: { messageId: string }) => {
+      if (messageId) updateMessageStatus(messageId, 'sent');
+    };
+
+    const handleMessageAck = ({ messageId, status }: { messageId: string; status: 'delivered' | 'read' }) => {
+      if (messageId && (status === 'delivered' || status === 'read')) {
+        updateMessageStatus(messageId, status);
+      }
+    };
+
+    const handleTyping = ({ isTyping }: { isTyping: boolean }) => {
+      setRemoteTyping(Boolean(isTyping));
+    };
+
+    const handleRelayError = ({ message: errMsg }: { message: string }) => {
+      toast.error(errMsg || 'Relay rejected message');
+    };
+
+    const handleScreenFrame = async ({ frame, iv }: { frame: string; iv: string }) => {
+      if (!relayEncryptionKey || !iv || !frame) return;
+      try {
+        const aad = `${roomCode}:screen`;
+        const plainBytes = await CryptoService.decryptChunk(
+          frame,
+          relayEncryptionKey,
+          iv,
+          aad
+        );
+        const base64 = CryptoService.arrayBufferToBase64(plainBytes.buffer as ArrayBuffer);
+        setScreenFrameData(base64);
+      } catch (err) {
+        console.error('[E2E] Failed to decrypt screen frame:', err);
+      }
+    };
+
+    const handleScreenShareStart = () => {
+      toast('Remote peer started encrypted screen sharing');
+    };
+
+    const handleScreenShareStop = () => {
+      toast('Remote peer stopped screen sharing');
+      setScreenFrameData(null);
+    };
+
+    const handleFileStart = async ({ fileId, encryptedMeta, metaIv, totalChunks }: any) => {
+      if (!relayEncryptionKey || !encryptedMeta || !metaIv) {
+        toast.error('Rejected unencrypted incoming file');
+        return;
+      }
+
+      try {
+        const aad = `${roomCode}:file-meta:${fileId}`;
+        const metaJson = await CryptoService.decryptText(
+          encryptedMeta,
+          relayEncryptionKey,
+          metaIv,
+          aad
+        );
+        const metadata = JSON.parse(metaJson) as {
+          name: string;
+          size: number;
+          type: string;
+          hash?: string;
+        };
+
+        incomingFiles.set(fileId, {
+          chunks: new Array(totalChunks),
+          metadata: { ...metadata, totalChunks },
+          receivedChunks: 0,
+        });
+
+        addFile({
+          id: fileId,
+          name: metadata.name,
+          size: metadata.size,
+          type: metadata.type,
+          status: 'transferring',
+          progress: 0,
+          direction: 'receiving',
+          timestamp: Date.now(),
+          encrypted: true,
+        });
+
+        toast(`Receiving encrypted file: ${metadata.name}`);
+      } catch (error) {
+        console.error('[E2E] Failed to decrypt file metadata:', error);
+        toast.error('Failed to decrypt incoming file metadata');
+      }
+    };
+
+    const handleFileChunk = ({ fileId, chunkIndex, data, iv }: any) => {
+      const transfer = incomingFiles.get(fileId);
+      if (!transfer || !iv || !data) return;
+
+      transfer.chunks[chunkIndex] = { data, iv };
       transfer.receivedChunks++;
-      
+
       const progress = (transfer.receivedChunks / transfer.metadata.totalChunks) * 100;
       updateFileProgress(fileId, Math.min(progress, 99));
-      
-      console.log(`[File-Receive] Chunk ${chunkIndex + 1}/${transfer.metadata.totalChunks} (${transfer.receivedChunks} received)`);
-    });
+    };
 
-    // Listen for file completion
-    socket.on('relay-file-complete', ({ fileId }: any) => {
-      const transfer = fileChunks.get(fileId);
-      if (!transfer) return;
-      
-      console.log('[File-Receive] Assembling file...');
-      
-      // Decode each chunk separately, then combine binary data
+    const handleFileComplete = async ({ fileId, hash }: any) => {
+      const transfer = incomingFiles.get(fileId);
+      if (!transfer || !relayEncryptionKey) return;
+
       try {
-        // Calculate total size
-        let totalSize = 0;
         const decodedChunks: Uint8Array[] = [];
-        
-        for (const chunkBase64 of transfer.chunks) {
-          const binaryString = atob(chunkBase64);
-          const bytes = new Uint8Array(binaryString.length);
-          for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
-          }
-          decodedChunks.push(bytes);
-          totalSize += bytes.length;
+        let totalSize = 0;
+
+        for (let i = 0; i < transfer.chunks.length; i++) {
+          const item = transfer.chunks[i];
+          if (!item) throw new Error(`Missing chunk ${i}`);
+          const aad = `${roomCode}:file-chunk:${fileId}:${i}`;
+          const plainBytes = await CryptoService.decryptChunk(
+            item.data,
+            relayEncryptionKey,
+            item.iv,
+            aad
+          );
+          decodedChunks.push(plainBytes);
+          totalSize += plainBytes.length;
         }
-        
-        // Combine all decoded chunks into one array
+
         const combined = new Uint8Array(totalSize);
         let offset = 0;
         for (const chunk of decodedChunks) {
           combined.set(chunk, offset);
           offset += chunk.length;
         }
-        
+
+        // Verify SHA-256 integrity hash
+        const expectedHash = transfer.metadata.hash || hash;
+        let verified = false;
+        if (expectedHash) {
+          const actualHash = await CryptoService.hashHex(combined.buffer as ArrayBuffer);
+          if (!CryptoService.secureCompareStrings(actualHash, expectedHash)) {
+            throw new Error('SHA-256 integrity check failed');
+          }
+          verified = true;
+        }
+
         const blob = new Blob([combined], { type: transfer.metadata.type });
-        
-        // Update existing file with blob - don't create duplicate
         setFileBlob(fileId, blob);
         updateFileProgress(fileId, 100);
         updateFileStatus(fileId, 'completed');
-        
-        toast.success(`Received ${transfer.metadata.name}`);
-        console.log('[File-Receive] File received successfully');
-        
-        fileChunks.delete(fileId);
-      } catch (error) {
-        console.error('[File-Receive] Failed to assemble file:', error);
+        updateFileMeta(fileId, { encrypted: true, verified });
+
+        toast.success(
+          verified
+            ? `Received & verified ${transfer.metadata.name}`
+            : `Received ${transfer.metadata.name}`
+        );
+      } catch (error: any) {
+        console.error('[E2E] File decrypt/verify failed:', error);
         updateFileStatus(fileId, 'failed');
-        toast.error('Failed to receive file');
+        toast.error(error?.message || 'Failed to decrypt or verify received file');
+      } finally {
+        incomingFiles.delete(fileId);
       }
-    });
+    };
+
+    socket.on('relay-message', handleRelayedMessage);
+    socket.on('relay-message-sent', handleMessageSent);
+    socket.on('message-ack', handleMessageAck);
+    socket.on('typing', handleTyping);
+    socket.on('relay-error', handleRelayError);
+    socket.on('screen-frame', handleScreenFrame);
+    socket.on('screen-share-start', handleScreenShareStart);
+    socket.on('screen-share-stop', handleScreenShareStop);
+    socket.on('relay-file-start', handleFileStart);
+    socket.on('relay-file-chunk', handleFileChunk);
+    socket.on('relay-file-complete', handleFileComplete);
 
     return () => {
-      socket.off('screen-frame');
-      socket.off('screen-share-start');
-      socket.off('screen-share-stop');
-      socket.off('relay-file-start');
-      socket.off('relay-file-chunk');
-      socket.off('relay-file-complete');
+      socket.off('relay-message', handleRelayedMessage);
+      socket.off('relay-message-sent', handleMessageSent);
+      socket.off('message-ack', handleMessageAck);
+      socket.off('typing', handleTyping);
+      socket.off('relay-error', handleRelayError);
+      socket.off('screen-frame', handleScreenFrame);
+      socket.off('screen-share-start', handleScreenShareStart);
+      socket.off('screen-share-stop', handleScreenShareStop);
+      socket.off('relay-file-start', handleFileStart);
+      socket.off('relay-file-chunk', handleFileChunk);
+      socket.off('relay-file-complete', handleFileComplete);
     };
-  }, [socket, setScreenFrameData, setActiveTab, addFile, updateFileProgress, updateFileStatus, setFileBlob]);
+  }, [
+    socket,
+    roomCode,
+    relayEncryptionKey,
+    addMessage,
+    updateMessageStatus,
+    setRemoteTyping,
+    setScreenFrameData,
+    addFile,
+    updateFileProgress,
+    updateFileStatus,
+    updateFileMeta,
+    setFileBlob,
+  ]);
 
-  // Draw screen frame on canvas
+  // Cleanup screen sharing on unmount
+  useEffect(() => {
+    return () => {
+      if (screenIntervalRef.current) clearInterval(screenIntervalRef.current);
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, []);
+
+  // Draw decrypted screen share frame onto canvas
   useEffect(() => {
     if (screenFrameData && screenCanvasRef.current) {
       const canvas = screenCanvasRef.current;
       const ctx = canvas.getContext('2d');
-      
       const img = new Image();
       img.onload = () => {
         canvas.width = img.width;
         canvas.height = img.height;
         ctx?.drawImage(img, 0, 0);
       };
-      img.src = 'data:image/jpeg;base64,' + screenFrameData;
+      img.src = `data:image/jpeg;base64,${screenFrameData}`;
     }
   }, [screenFrameData]);
 
   const handleSendMessage = async () => {
-    if (!message.trim()) return;
+    const text = message.trim();
+    if (!text) return;
 
-    let encrypted = false;
+    const msgId = CryptoService.generateId(16);
+    const timestamp = Date.now();
 
-    const msg = {
-      id: CryptoService.generateId(16),
-      content: message.trim(),
-      sender: 'local' as const,
-      timestamp: Date.now(),
-      status: 'sending' as const,
-      encrypted: false,
-    };
-
-    addMessage(msg);
-    
-    // Try P2P first, fallback to relay
-    const canUseP2P = p2pConnection && p2pConnection.isConnected();
-    
-    if (canUseP2P) {
+    // Try direct P2P WebRTC only if genuinely connected with negotiated key
+    if (p2pConnection && p2pConnection.isConnected() && p2pConnection.hasEncryptionKey()) {
+      addMessage({
+        id: msgId,
+        content: text,
+        sender: 'local',
+        timestamp,
+        status: 'sending',
+        encrypted: true,
+      });
       try {
-        console.log('[ChatInterface] Sending message via P2P...');
-        await p2pConnection.sendMessage(message.trim());
-        console.log('[ChatInterface] Message sent via P2P');
+        await p2pConnection.sendMessage(text);
+        updateMessageStatus(msgId, 'sent');
         setMessage('');
-        sendTypingIndicator(false);
+        sendTypingIndicator(false, socket, roomCode, p2pConnection);
         return;
-      } catch (error: any) {
-        console.warn('[ChatInterface] P2P send failed, trying relay:', error);
+      } catch (error) {
+        updateMessageStatus(msgId, 'failed');
+        toast.error('Failed to send encrypted P2P message');
+        return;
       }
     }
 
-    // Fallback: Use signaling server relay with E2E encryption
-    if (socket && roomCode) {
-      try {
-        console.log('[ChatInterface] Sending message via relay with E2E encryption...');
-        
-        let encryptedContent = message.trim();
-        let iv = null;
-        let isEncrypted = false;
-        
-        // ALWAYS encrypt if we have relay encryption key (derived from room code)
-        const encryptionKey = relayEncryptionKey || p2pConnection?.encryptionKey;
-        
-        if (encryptionKey) {
-          try {
-            const encoder = new TextEncoder();
-            const messageBuffer = encoder.encode(message.trim());
-            const encrypted = await CryptoService.encrypt(messageBuffer.buffer, encryptionKey);
-            encryptedContent = CryptoService.arrayBufferToBase64(encrypted.encrypted);
-            iv = CryptoService.arrayBufferToBase64(encrypted.iv.buffer);
-            isEncrypted = true;
-            console.log('[ChatInterface] ✅ Message encrypted with AES-256-GCM');
-          } catch (error) {
-            console.warn('[ChatInterface] Encryption failed, sending plain text:', error);
-          }
-        } else {
-          console.warn('[ChatInterface] ⚠️ NO ENCRYPTION KEY - Sending plain text!');
-        }
-        
-        socket.emit('relay-message', {
-          roomCode,
-          message: {
-            id: msg.id,
-            content: encryptedContent,
-            timestamp: msg.timestamp,
-          },
-          encrypted: isEncrypted,
-          iv: iv,
-        });
-        
-        // Mark message as encrypted
-        updateMessageEncryption(msg.id, isEncrypted);
-        
-        console.log('[ChatInterface] Message sent via relay', isEncrypted ? '(encrypted)' : '(plain text)');
-        toast.success(isEncrypted ? 'Message sent 🔒 Encrypted' : 'Message sent');
-        setMessage('');
-        sendTypingIndicator(false);
-      } catch (error: any) {
-        console.error('[ChatInterface] Relay send failed:', error);
-        toast.error('Failed to send message');
-      }
-    } else {
-      console.error('[ChatInterface] No connection method available');
-      toast.error('Not connected - no relay available');
+    // Fail-closed E2EE relay path
+    if (!socket || !roomCode) {
+      toast.error('Not connected to an encrypted room');
+      return;
+    }
+
+    if (!relayEncryptionKey) {
+      toast.error('E2E key exchange incomplete — refusing to send plaintext');
+      return;
+    }
+
+    addMessage({
+      id: msgId,
+      content: text,
+      sender: 'local',
+      timestamp,
+      status: 'sending',
+      encrypted: true,
+    });
+
+    try {
+      const aad = `${roomCode}:msg:${msgId}`;
+      const encrypted = await CryptoService.encryptText(text, relayEncryptionKey, aad);
+
+      socket.emit('relay-message', {
+        roomCode,
+        message: {
+          id: msgId,
+          content: encrypted.encrypted,
+          timestamp,
+        },
+        encrypted: true,
+        iv: encrypted.iv,
+      });
+
+      setMessage('');
+      sendTypingIndicator(false, socket, roomCode, p2pConnection);
+    } catch (error) {
+      console.error('[E2E] Failed to encrypt message:', error);
+      updateMessageStatus(msgId, 'failed');
+      toast.error('Encryption failed — message was not sent');
     }
   };
 
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const sendEncryptedFile = useCallback(
+    async (file: File) => {
+      if (!ALLOWED_FILE_TYPES.includes(file.type)) {
+        toast.error('Unsupported file type (allowed: images, PDF, TXT)');
+        return;
+      }
 
-    // Validate file type - only images and PDFs
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'application/pdf'];
-    if (!allowedTypes.includes(file.type)) {
-      toast.error('Only images (JPG, PNG, GIF) and PDFs are supported');
-      return;
-    }
+      if (file.size > MAX_FILE_SIZE) {
+        toast.error('File size must be less than 50MB');
+        return;
+      }
 
-    if (file.size > 50 * 1024 * 1024) { // 50MB limit
-      toast.error('File size must be less than 50MB');
-      return;
-    }
+      if (!socket || !roomCode) {
+        toast.error('Not connected to room');
+        return;
+      }
 
-    if (!socket || !roomCode) {
-      toast.error('Not connected to room');
-      return;
-    }
+      if (!relayEncryptionKey) {
+        toast.error('E2E key exchange incomplete — refusing to send unencrypted file');
+        return;
+      }
 
-    try {
       const transferId = CryptoService.generateId(16);
-      
-      // Add file to UI
       addFile({
         id: transferId,
         name: file.name,
@@ -377,217 +484,90 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
         progress: 0,
         direction: 'sending',
         timestamp: Date.now(),
+        encrypted: true,
       });
 
-      toast.success(`Uploading ${file.name}...`);
-      
-      // Read file as array buffer for chunked transfer
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const arrayBuffer = reader.result as ArrayBuffer;
-        const uint8Array = new Uint8Array(arrayBuffer);
-        
-        console.log('[File] Starting chunked upload:', file.name, file.size, 'bytes');
-        
-        // Send file metadata first
-        socket.emit('relay-file-start', {
-          roomCode,
-          fileId: transferId,
+      try {
+        const buffer = await file.arrayBuffer();
+        const plainBytes = new Uint8Array(buffer);
+        const fileHash = await CryptoService.hashHex(buffer);
+        const totalChunks = Math.max(1, Math.ceil(plainBytes.byteLength / CHUNK_SIZE));
+
+        // Encrypt metadata (filename, size, type, SHA-256 hash)
+        const metaPayload = JSON.stringify({
           name: file.name,
           size: file.size,
           type: file.type,
-          totalChunks: Math.ceil(file.size / (256 * 1024)), // 256KB chunks
+          hash: fileHash,
         });
-        
-        // Send file in chunks
-        const chunkSize = 256 * 1024; // 256KB per chunk
-        const totalChunks = Math.ceil(file.size / chunkSize);
-        
+        const encryptedMeta = await CryptoService.encryptText(
+          metaPayload,
+          relayEncryptionKey,
+          `${roomCode}:file-meta:${transferId}`
+        );
+
+        socket.emit('relay-file-start', {
+          roomCode,
+          fileId: transferId,
+          encryptedMeta: encryptedMeta.encrypted,
+          metaIv: encryptedMeta.iv,
+          totalChunks,
+        });
+
         for (let i = 0; i < totalChunks; i++) {
-          const start = i * chunkSize;
-          const end = Math.min(start + chunkSize, file.size);
-          const chunk = uint8Array.slice(start, end);
-          
-          // Convert chunk to base64 properly without stack overflow
-          let binary = '';
-          const len = chunk.byteLength;
-          for (let j = 0; j < len; j++) {
-            binary += String.fromCharCode(chunk[j]);
-          }
-          const chunkBase64 = btoa(binary);
-          
-          // Send chunk
+          const start = i * CHUNK_SIZE;
+          const end = Math.min(start + CHUNK_SIZE, plainBytes.byteLength);
+          const slice = plainBytes.subarray(start, end);
+          const encChunk = await CryptoService.encryptChunk(
+            slice,
+            relayEncryptionKey,
+            `${roomCode}:file-chunk:${transferId}:${i}`
+          );
+
           socket.emit('relay-file-chunk', {
             roomCode,
             fileId: transferId,
             chunkIndex: i,
             totalChunks,
-            data: chunkBase64,
+            data: encChunk.encrypted,
+            iv: encChunk.iv,
           });
-          
-          // Update progress
+
           const progress = ((i + 1) / totalChunks) * 100;
           updateFileProgress(transferId, Math.min(progress, 99));
-          
-          // Small delay to prevent overwhelming the server
-          await new Promise(resolve => setTimeout(resolve, 10));
+          await new Promise((resolve) => setTimeout(resolve, 10));
         }
-        
-        // Send completion
-        console.log('[File] Sending completion signal for:', file.name);
+
         socket.emit('relay-file-complete', {
           roomCode,
           fileId: transferId,
+          hash: fileHash,
         });
-        
-        console.log('[File] Upload complete:', file.name, 'Total chunks sent:', totalChunks);
+
         updateFileProgress(transferId, 100);
         updateFileStatus(transferId, 'completed');
-        toast.success(`${file.name} sent successfully!`);
-      };
-      
-      reader.onerror = () => {
-        console.error('[File] Failed to read file');
-        toast.error('Failed to read file');
+        updateFileMeta(transferId, { encrypted: true, verified: true });
+        toast.success(`Encrypted & sent ${file.name}`);
+      } catch (error) {
+        console.error('[E2E] File encryption/send error:', error);
         updateFileStatus(transferId, 'failed');
-      };
-      
-      reader.readAsArrayBuffer(file);
-    } catch (error) {
-      toast.error('Failed to send file');
-      console.error('File send error:', error);
-    }
+        toast.error('Failed to encrypt and send file');
+      }
+    },
+    [socket, roomCode, relayEncryptionKey, addFile, updateFileProgress, updateFileStatus, updateFileMeta]
+  );
 
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
-  };
-
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(true);
-  };
-
-  const handleDragLeave = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) await sendEncryptedFile(file);
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-
     const file = e.dataTransfer.files[0];
-    if (!file) return;
-
-    // Validate file type - only images and PDFs
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'application/pdf'];
-    if (!allowedTypes.includes(file.type)) {
-      toast.error('Only images (JPG, PNG, GIF) and PDFs are supported');
-      return;
-    }
-
-    if (file.size > 50 * 1024 * 1024) { // 50MB limit
-      toast.error('File size must be less than 50MB');
-      return;
-    }
-
-    if (!socket || !roomCode) {
-      toast.error('Not connected to room');
-      return;
-    }
-
-    try {
-      const transferId = CryptoService.generateId(16);
-      
-      // Add file to UI
-      addFile({
-        id: transferId,
-        name: file.name,
-        size: file.size,
-        type: file.type,
-        status: 'transferring',
-        progress: 0,
-        direction: 'sending',
-        timestamp: Date.now(),
-      });
-
-      toast.success(`Uploading ${file.name}...`);
-      
-      // Read file as array buffer for chunked transfer
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const arrayBuffer = reader.result as ArrayBuffer;
-        const uint8Array = new Uint8Array(arrayBuffer);
-        
-        console.log('[File-Drop] Starting chunked upload:', file.name, file.size, 'bytes');
-        
-        // Send file metadata first
-        socket.emit('relay-file-start', {
-          roomCode,
-          fileId: transferId,
-          name: file.name,
-          size: file.size,
-          type: file.type,
-          totalChunks: Math.ceil(file.size / (256 * 1024)),
-        });
-        
-        // Send file in chunks
-        const chunkSize = 256 * 1024; // 256KB per chunk
-        const totalChunks = Math.ceil(file.size / chunkSize);
-        
-        for (let i = 0; i < totalChunks; i++) {
-          const start = i * chunkSize;
-          const end = Math.min(start + chunkSize, file.size);
-          const chunk = uint8Array.slice(start, end);
-          
-          // Convert chunk to base64 properly without stack overflow
-          let binary = '';
-          const len = chunk.byteLength;
-          for (let j = 0; j < len; j++) {
-            binary += String.fromCharCode(chunk[j]);
-          }
-          const chunkBase64 = btoa(binary);
-          
-          // Send chunk
-          socket.emit('relay-file-chunk', {
-            roomCode,
-            fileId: transferId,
-            chunkIndex: i,
-            totalChunks,
-            data: chunkBase64,
-          });
-          
-          // Update progress
-          const progress = ((i + 1) / totalChunks) * 100;
-          updateFileProgress(transferId, Math.min(progress, 99));
-          
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        
-        // Send completion
-        socket.emit('relay-file-complete', {
-          roomCode,
-          fileId: transferId,
-        });
-        
-        console.log('[File-Drop] Upload complete:', file.name);
-        updateFileProgress(transferId, 100);
-        updateFileStatus(transferId, 'completed');
-        toast.success(`${file.name} sent!`);
-      };
-      
-      reader.onerror = () => {
-        console.error('[File-Drop] Failed to read file');
-        toast.error('Failed to read file');
-        updateFileStatus(transferId, 'failed');
-      };
-      
-      reader.readAsArrayBuffer(file);
-    } catch (error) {
-      toast.error('Failed to send file');
-      console.error('File send error:', error);
-    }
+    if (file) await sendEncryptedFile(file);
   };
 
   const handleKeyPress = (e: React.KeyboardEvent) => {
@@ -598,11 +578,13 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
   };
 
   const toggleScreenShare = async () => {
-    // Screen sharing via relay - no P2P connection needed
     if (isScreenSharing) {
-      // Stop screen share
+      if (screenIntervalRef.current) {
+        clearInterval(screenIntervalRef.current);
+        screenIntervalRef.current = null;
+      }
       if (streamRef.current) {
-        streamRef.current.getTracks().forEach(track => track.stop());
+        streamRef.current.getTracks().forEach((track) => track.stop());
         streamRef.current = null;
       }
       if (socket && roomCode) {
@@ -611,108 +593,168 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
       setIsScreenSharing(false);
       setScreenFrameData(null);
       toast.success('Screen sharing stopped');
-    } else {
-      // Start screen share via relay
-      try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { 
-            width: { ideal: 1920 }, 
-            height: { ideal: 1080 }, 
-            frameRate: { ideal: 60, max: 60 }
+      return;
+    }
+
+    if (!relayEncryptionKey) {
+      toast.error('E2E key exchange incomplete — refusing to share screen unencrypted');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 10, max: 15 },
+        },
+      });
+      streamRef.current = stream;
+
+      if (socket && roomCode) {
+        socket.emit('screen-share-start', { roomCode });
+
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+        const video = document.createElement('video');
+        video.srcObject = stream;
+        await video.play();
+
+        let busy = false;
+        const captureFrame = async () => {
+          if (busy || !streamRef.current || !ctx || !relayEncryptionKey) return;
+          busy = true;
+          try {
+            const scale = Math.min(1, 960 / (video.videoWidth || 960));
+            canvas.width = Math.round((video.videoWidth || 960) * scale);
+            canvas.height = Math.round((video.videoHeight || 540) * scale);
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            const blob = await new Promise<Blob | null>((resolve) =>
+              canvas.toBlob(resolve, 'image/jpeg', 0.55)
+            );
+            if (!blob) return;
+            const buf = new Uint8Array(await blob.arrayBuffer());
+            const encrypted = await CryptoService.encryptChunk(
+              buf,
+              relayEncryptionKey,
+              `${roomCode}:screen`
+            );
+            socket.emit('screen-frame', {
+              roomCode,
+              frame: encrypted.encrypted,
+              iv: encrypted.iv,
+            });
+          } catch (err) {
+            console.error('[E2E] Screen frame encryption error:', err);
+          } finally {
+            busy = false;
           }
-        });
-        streamRef.current = stream;
-        
-        if (socket && roomCode) {
-          socket.emit('screen-share-start', { roomCode });
-          
-          // Capture and send frames
-          const canvas = document.createElement('canvas');
-          const ctx = canvas.getContext('2d', { alpha: false });
-          const video = document.createElement('video');
-          video.srcObject = stream;
-          video.play();
-          
-          let frameInterval: any;
-          let isCapturing = true;
-          let frameCount = 0;
-          
-          const captureFrame = () => {
-            if (isCapturing && streamRef.current && ctx) {
-              canvas.width = video.videoWidth || 1920;
-              canvas.height = video.videoHeight || 1080;
-              ctx.drawImage(video, 0, 0);
-              // Higher quality JPEG for better clarity
-              const frame = canvas.toDataURL('image/jpeg', 0.85);
-              socket.emit('screen-frame', { roomCode, frame });
-              frameCount++;
-            }
-          };
-          
-          video.onloadedmetadata = () => {
-            console.log('[ScreenShare] Started at resolution:', video.videoWidth, 'x', video.videoHeight);
-            frameInterval = setInterval(captureFrame, 16); // 60 FPS (1000ms/60 = ~16ms)
-          };
-          
-          stream.getVideoTracks()[0].onended = () => {
-            isCapturing = false;
-            clearInterval(frameInterval);
-            setIsScreenSharing(false);
-            setScreenFrameData(null);
-            if (socket && roomCode) {
-              socket.emit('screen-share-stop', { roomCode });
-            }
-          };
-        }
-        
-        setIsScreenSharing(true);
-        toast.success('Screen sharing started');
-      } catch (error) {
-        toast.error('Failed to start screen share');
-        console.error('Screen share error:', error);
+        };
+
+        screenIntervalRef.current = setInterval(captureFrame, 250); // ~4 FPS encrypted
+
+        stream.getVideoTracks()[0].onended = () => {
+          if (screenIntervalRef.current) {
+            clearInterval(screenIntervalRef.current);
+            screenIntervalRef.current = null;
+          }
+          streamRef.current = null;
+          setIsScreenSharing(false);
+          setScreenFrameData(null);
+          socket.emit('screen-share-stop', { roomCode });
+        };
       }
+
+      setIsScreenSharing(true);
+      toast.success('Encrypted screen sharing started');
+    } catch (error) {
+      toast.error('Failed to start screen share');
+      console.error('Screen share error:', error);
     }
   };
 
+  const handleCopyFingerprint = async () => {
+    if (!keyFingerprint) return;
+    try {
+      await navigator.clipboard.writeText(keyFingerprint);
+      setCopiedFingerprint(true);
+      toast.success('Safety number copied');
+      setTimeout(() => setCopiedFingerprint(false), 2000);
+    } catch {
+      toast.error('Failed to copy safety number');
+    }
+  };
+
+  const hasVerifiedKey = keyExchangeState === 'verified' && Boolean(relayEncryptionKey);
+  const transportLabel =
+    transportMode === 'p2p-webrtc'
+      ? 'Direct WebRTC P2P'
+      : transportMode === 'relay-e2ee'
+        ? 'Zero-Knowledge Relay (E2EE)'
+        : 'Disconnected';
+
   return (
-    <div className="h-screen flex flex-col bg-[#1B1C1F] overflow-hidden">
-      {/* Top Navigation Bar */}
-      <div className="bg-[#2C2E33] border-b border-[#2C6BED]/20 px-3 sm:px-4 py-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+    <div className="h-screen flex flex-col bg-[#09090b] text-zinc-100 overflow-hidden">
+      {/* Top Bar */}
+      <div className="bg-[#111113] border-b border-white/[0.08] px-3 sm:px-5 py-3">
+        <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             {onBackToDashboard && (
               <button
                 onClick={onBackToDashboard}
-                className="p-2 hover:bg-[#2C6BED]/20 rounded-lg transition-colors shrink-0"
+                className="p-2 hover:bg-zinc-800 rounded-lg transition-colors shrink-0 text-zinc-400 hover:text-white"
+                aria-label="Back"
               >
-                <ArrowLeft className="w-5 h-5" />
+                <ArrowLeft className="w-4 h-4" />
               </button>
             )}
-            <div className="w-8 h-8 sm:w-10 sm:h-10 bg-gradient-to-br from-[#2C6BED] to-[#1851B4] rounded-xl flex items-center justify-center shrink-0">
-              <MessageSquare className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
+            <div className="w-9 h-9 bg-zinc-900 border border-white/[0.1] rounded-xl flex items-center justify-center shrink-0">
+              <MessageSquare className="w-4 h-4 text-blue-400" />
             </div>
             <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-bold truncate">SecureChat</h1>
-              <div className="flex items-center gap-2">
-                <span className="w-2 h-2 bg-green-400 rounded-full"></span>
-                <p className="text-xs text-[#B0B3B8]">
-                  {p2pConnection?.isConnected() ? 'Connected' : 'Connecting...'}
-                </p>
+              <h1 className="text-sm sm:text-base font-semibold truncate text-white">
+                {roomName || `Room ${roomCode}`}
+              </h1>
+              <div className="flex items-center gap-2 text-xs">
+                {hasVerifiedKey ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="text-emerald-400 font-medium truncate">
+                      E2E Encrypted · ECDH P-384
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="text-amber-400 font-medium truncate">
+                      Key exchange pending
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            <button className="p-2 hover:bg-[#2C6BED]/20 rounded-lg transition-colors hidden sm:block">
-              <Search className="w-5 h-5" />
-            </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {keyFingerprint && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/[0.08] hover:border-white/[0.16] text-[11px] font-mono text-zinc-300 transition-colors"
+                title="Click to inspect safety number"
+              >
+                <Lock className="w-3 h-3 text-emerald-400" />
+                <span>{keyFingerprint.slice(0, 9)}...</span>
+              </button>
+            )}
             {onLogout && (
               <button
                 onClick={onLogout}
-                className="p-2 hover:bg-red-500/20 rounded-lg transition-colors text-red-400"
+                className="p-2 hover:bg-red-500/10 rounded-lg transition-colors text-zinc-400 hover:text-red-400"
                 title="Logout"
               >
-                <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
+                <LogOut className="w-4 h-4" />
               </button>
             )}
           </div>
@@ -720,43 +762,46 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
       </div>
 
       <div className="flex-1 overflow-hidden relative">
-        <div className="container mx-auto h-full max-w-4xl px-2 sm:px-4 md:px-6">
-          {/* Screen Share Display - Mobile Optimized */}
+        <div className="max-w-4xl mx-auto h-full flex flex-col px-3 sm:px-5">
+          {/* Encrypted Screen Share Overlay */}
           {screenFrameData && (
-            <div className="fixed top-2 right-2 left-2 sm:left-auto sm:right-4 sm:top-4 z-50 bg-black/95 border-2 border-[#2C6BED] rounded-lg p-2 shadow-lg max-h-[40vh] sm:max-h-[60vh] md:max-h-[80vh] overflow-auto">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-xs text-[#2C6BED] font-medium">Screen Share</span>
+            <div className="fixed top-4 right-4 z-50 bg-[#111113] border border-white/[0.12] rounded-xl p-2 shadow-2xl max-w-[90vw] sm:max-w-lg">
+              <div className="flex items-center justify-between px-1 mb-1.5">
+                <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
+                  <Lock className="w-3 h-3" />
+                  Encrypted screen share
+                </span>
                 <button
                   onClick={() => setScreenFrameData(null)}
-                  className="text-red-400 hover:text-red-300 p-1"
+                  className="text-zinc-400 hover:text-white p-1"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <canvas ref={screenCanvasRef} className="w-full sm:max-w-md md:max-w-2xl rounded" />
+              <canvas ref={screenCanvasRef} className="w-full rounded-lg bg-black" />
             </div>
           )}
-          
-          {/* Tab Navigation - Mobile Optimized */}
-          <div className="flex gap-1 sm:gap-2 py-2 sm:py-3 border-b border-[#2C2E33] overflow-x-auto scrollbar-hide">
+
+          {/* Tab Navigation */}
+          <div className="flex gap-1.5 py-2.5 border-b border-white/[0.06] shrink-0">
             {[
               { id: 'chat', icon: MessageSquare, label: 'Chat', count: messages.length },
               { id: 'files', icon: FolderOpen, label: 'Files', count: files.length },
-              { id: 'settings', icon: Settings, label: 'Settings' },
+              { id: 'settings', icon: Settings, label: 'Security' },
             ].map((tab) => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id as any)}
-                className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-lg transition-all font-medium text-sm whitespace-nowrap ${
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg transition-colors text-xs sm:text-sm font-medium ${
                   activeTab === tab.id
-                    ? 'bg-[#2C6BED] text-white shadow-lg'
-                    : 'text-[#B0B3B8] hover:bg-[#2C2E33] hover:text-white'
+                    ? 'bg-zinc-800 text-white border border-white/[0.08]'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
                 }`}
               >
-                <tab.icon className="w-4 h-4 sm:w-5 sm:h-5" />
-                <span className="hidden xs:inline">{tab.label}</span>
+                <tab.icon className="w-4 h-4" />
+                <span>{tab.label}</span>
                 {tab.count !== undefined && tab.count > 0 && (
-                  <span className="bg-white text-[#2C6BED] text-xs px-1.5 sm:px-2 py-0.5 rounded-full font-bold min-w-[20px] text-center">
+                  <span className="bg-zinc-700 text-zinc-200 text-[11px] px-1.5 py-0.2 rounded-full font-mono">
                     {tab.count}
                   </span>
                 )}
@@ -764,21 +809,27 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
             ))}
           </div>
 
-          {/* Content Area */}
+          {/* Content */}
           <div
             className="flex-1 overflow-hidden relative"
-            onDragOver={handleDragOver}
-            onDragLeave={handleDragLeave}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+            }}
             onDrop={handleDrop}
           >
             <AnimatePresence mode="wait">
               {activeTab === 'chat' && (
                 <motion.div
                   key="chat"
-                  initial={{ opacity: 0, x: -20 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: 20 }}
-                  className="h-[calc(100vh-180px)] sm:h-[calc(100vh-200px)]"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="h-full"
                 >
                   <MessageList />
                 </motion.div>
@@ -787,10 +838,10 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
               {activeTab === 'files' && (
                 <motion.div
                   key="files"
-                  initial={{ opacity: 0, x: -20 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: 20 }}
-                  className="h-[calc(100vh-180px)] sm:h-[calc(100vh-200px)]"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="h-full"
                 >
                   <FileTransfer />
                 </motion.div>
@@ -799,43 +850,85 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
               {activeTab === 'settings' && (
                 <motion.div
                   key="settings"
-                  initial={{ opacity: 0, x: -20 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: 20 }}
-                  className="h-[calc(100vh-180px)] sm:h-[calc(100vh-200px)] overflow-y-auto p-3 sm:p-4"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="h-full overflow-y-auto py-4"
                 >
-                  <div className="bg-[#2C2E33] border border-[#2C6BED]/30 rounded-xl p-4 sm:p-6 text-white">
-                    <h3 className="text-lg sm:text-xl font-semibold mb-4 text-[#2C6BED]">Settings</h3>
-                    <div className="space-y-3 sm:space-y-4">
-                      <div>
-                        <p className="text-sm text-[#B0B3B8] mb-1">Connection Status</p>
-                        <p className="font-medium text-white">{p2pConnection?.getState()}</p>
-                      </div>
-                      <div>
-                        <p className="text-sm text-[#B0B3B8] mb-1">Encryption</p>
-                        <p className="font-medium text-white">AES-256-GCM with ECDH Key Exchange</p>
-                      </div>
-                      <div>
-                        <p className="text-sm text-[#B0B3B8] mb-1">Protocol</p>
-                        <p className="font-medium text-white">WebRTC with P2P Data Channels</p>
-                      </div>
-                      <div>
-                        <p className="text-sm text-[#B0B3B8] mb-1">File Transfer</p>
-                        <p className="font-medium text-white">Optimized • Relay Server</p>
-                      </div>
-                      <div className="pt-4 border-t border-[#2C6BED]/30">
+                  <div className="bg-[#111113] border border-white/[0.08] rounded-2xl p-5 sm:p-6 space-y-5">
+                    <div className="flex items-center gap-2.5">
+                      <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                      <h3 className="text-base font-semibold text-white">Session Security</h3>
+                    </div>
+
+                    {/* Safety Number / Fingerprint */}
+                    <div className="p-4 rounded-xl bg-zinc-950/80 border border-white/[0.08] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-zinc-300">
+                          Safety Number (SHA-256)
+                        </p>
                         <Button
-                          onClick={toggleScreenShare}
-                          className={`w-full text-sm sm:text-base py-3 ${
-                            isScreenSharing
-                              ? 'bg-red-500/20 border border-red-500 text-red-400 hover:bg-red-500/30'
-                              : 'bg-[#2C6BED] border-0 text-white hover:bg-[#1851B4]'
-                          } transition-all rounded-lg font-medium`}
+                          onClick={handleCopyFingerprint}
+                          variant="outline"
+                          size="sm"
+                          disabled={!keyFingerprint}
+                          className="h-7 px-2.5 bg-zinc-900 border-white/[0.1] hover:bg-zinc-800 text-zinc-200 text-xs"
                         >
-                          <Monitor className="w-4 h-4 sm:w-5 sm:h-5 mr-2" />
-                          {isScreenSharing ? 'Stop Screen Share' : 'Start Screen Share'}
+                          {copiedFingerprint ? (
+                            <>
+                              <Check className="w-3 h-3 mr-1 text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3 mr-1" />
+                              Copy
+                            </>
+                          )}
                         </Button>
                       </div>
+                      <p className="font-mono text-base sm:text-lg tracking-wider text-emerald-400 break-all">
+                        {keyFingerprint || 'Awaiting key exchange...'}
+                      </p>
+                      <p className="text-xs text-zinc-500 leading-relaxed">
+                        Compare this code with your peer over a trusted channel (call or in person).
+                        If both codes match, no one — including the relay server — can intercept your session.
+                      </p>
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-3 text-sm">
+                      <div className="p-3.5 rounded-xl bg-zinc-950/60 border border-white/[0.06]">
+                        <p className="text-xs text-zinc-500 mb-1">Key Exchange</p>
+                        <p className="font-medium text-zinc-100">ECDH P-384 + HKDF-SHA-256</p>
+                      </div>
+                      <div className="p-3.5 rounded-xl bg-zinc-950/60 border border-white/[0.06]">
+                        <p className="text-xs text-zinc-500 mb-1">Payload Cipher</p>
+                        <p className="font-medium text-zinc-100">AES-256-GCM (AAD + 96-bit IV)</p>
+                      </div>
+                      <div className="p-3.5 rounded-xl bg-zinc-950/60 border border-white/[0.06]">
+                        <p className="text-xs text-zinc-500 mb-1">Active Transport</p>
+                        <p className="font-medium text-zinc-100">{transportLabel}</p>
+                      </div>
+                      <div className="p-3.5 rounded-xl bg-zinc-950/60 border border-white/[0.06]">
+                        <p className="text-xs text-zinc-500 mb-1">Relay RTT</p>
+                        <p className="font-medium font-mono text-zinc-100">
+                          {relayLatencyMs !== null ? `${relayLatencyMs} ms` : 'Measuring...'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-white/[0.06]">
+                      <Button
+                        onClick={toggleScreenShare}
+                        className={`w-full h-10 text-sm font-medium rounded-lg ${
+                          isScreenSharing
+                            ? 'bg-red-500/15 border border-red-500/40 text-red-300 hover:bg-red-500/25'
+                            : 'bg-white hover:bg-zinc-200 text-zinc-950'
+                        }`}
+                      >
+                        <Monitor className="w-4 h-4 mr-2" />
+                        {isScreenSharing ? 'Stop Encrypted Screen Share' : 'Start Encrypted Screen Share'}
+                      </Button>
                     </div>
                   </div>
                 </motion.div>
@@ -849,79 +942,73 @@ export function ChatInterface({ onBackToDashboard, onLogout }: { onBackToDashboa
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
-                  className="absolute inset-0 bg-[#2C6BED]/20 backdrop-blur-sm border-2 border-dashed border-[#2C6BED] rounded-lg flex items-center justify-center z-50"
+                  className="absolute inset-0 bg-[#09090b]/85 backdrop-blur-sm border-2 border-dashed border-blue-500/60 rounded-xl flex items-center justify-center z-50 m-2"
                 >
                   <div className="text-center px-4">
-                    <FolderOpen className="w-12 h-12 sm:w-16 sm:h-16 text-[#2C6BED] mx-auto mb-4" />
-                    <p className="text-[#2C6BED] text-lg sm:text-xl font-semibold">Drop file to send</p>
-                    <p className="text-[#B0B3B8] text-xs sm:text-sm mt-2">Max 50MB • JPG, PNG, GIF, PDF</p>
+                    <FolderOpen className="w-10 h-10 text-blue-400 mx-auto mb-3" />
+                    <p className="text-white text-base font-medium">Drop file to encrypt &amp; send</p>
+                    <p className="text-zinc-400 text-xs mt-1">Max 50MB · AES-256-GCM encrypted</p>
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
           </div>
 
-          {/* Input Area - Mobile Optimized */}
+          {/* Input Bar */}
           {activeTab === 'chat' && (
-            <div className="py-2 sm:py-3 px-2 sm:px-0 bg-[#1B1C1F] border-t border-[#2C2E33]">
+            <div className="py-3 border-t border-white/[0.06] shrink-0">
               {isRemoteTyping && (
-                <motion.div
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  className="text-xs sm:text-sm text-[#B0B3B8] mb-2 flex items-center gap-2"
-                >
-                  <span>Typing...</span>
-                  <span className="flex gap-1">
-                    <span className="w-1.5 h-1.5 bg-[#2C6BED] rounded-full animate-pulse" />
-                    <span className="w-1.5 h-1.5 bg-[#2C6BED] rounded-full animate-pulse delay-75" />
-                    <span className="w-1.5 h-1.5 bg-[#2C6BED] rounded-full animate-pulse delay-150" />
-                  </span>
-                </motion.div>
+                <p className="text-xs text-zinc-400 mb-2">Peer is typing...</p>
               )}
-              
               <div className="flex gap-2">
                 <input
                   type="file"
                   ref={fileInputRef}
                   onChange={handleFileSelect}
-                  accept="image/jpeg,image/jpg,image/png,image/gif,application/pdf"
+                  accept={ALLOWED_FILE_TYPES.join(',')}
                   className="hidden"
                 />
                 <Button
                   onClick={() => fileInputRef.current?.click()}
                   variant="outline"
                   size="icon"
-                  className="border-[#2C2E33] bg-[#2C2E33] text-[#2C6BED] hover:bg-[#2C6BED] hover:text-white shrink-0 h-10 w-10 sm:h-11 sm:w-11 rounded-xl"
+                  disabled={!hasVerifiedKey}
+                  className="border-white/[0.09] bg-[#111113] text-zinc-300 hover:bg-zinc-800 hover:text-white shrink-0 h-10 w-10 rounded-lg"
+                  title="Send encrypted file"
                 >
-                  <Paperclip className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <Paperclip className="w-4 h-4" />
                 </Button>
                 <Button
                   onClick={toggleScreenShare}
                   variant="outline"
                   size="icon"
-                  className={`shrink-0 h-10 w-10 sm:h-11 sm:w-11 rounded-xl ${
+                  disabled={!hasVerifiedKey}
+                  className={`shrink-0 h-10 w-10 rounded-lg ${
                     isScreenSharing
-                      ? 'border-red-500 bg-red-500/20 text-red-400 hover:bg-red-500/30'
-                      : 'border-[#2C2E33] bg-[#2C2E33] text-[#2C6BED] hover:bg-[#2C6BED] hover:text-white'
+                      ? 'border-red-500/50 bg-red-500/15 text-red-400 hover:bg-red-500/25'
+                      : 'border-white/[0.09] bg-[#111113] text-zinc-300 hover:bg-zinc-800 hover:text-white'
                   }`}
-                  title={isScreenSharing ? 'Stop Screen Share' : 'Start Screen Share'}
+                  title={isScreenSharing ? 'Stop screen share' : 'Start encrypted screen share'}
                 >
-                  <Monitor className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <Monitor className="w-4 h-4" />
                 </Button>
                 <Input
-                  placeholder="Message..."
+                  placeholder={
+                    hasVerifiedKey ? 'Write an encrypted message...' : 'Waiting for E2E key exchange...'
+                  }
                   value={message}
                   onChange={(e) => setMessage(e.target.value)}
-                  onKeyPress={handleKeyPress}
-                  className="bg-[#2C2E33] border-[#2C2E33] text-white placeholder:text-[#B0B3B8] focus:border-[#2C6BED] focus:ring-1 focus:ring-[#2C6BED] rounded-xl h-10 sm:h-11 text-sm sm:text-base"
+                  onKeyDown={handleKeyPress}
+                  disabled={!hasVerifiedKey}
+                  className="bg-[#111113] border-white/[0.09] text-white placeholder:text-zinc-500 focus-visible:ring-1 focus-visible:ring-blue-500/60 focus-visible:border-blue-500/60 focus-visible:ring-offset-0 rounded-lg h-10 text-sm"
                 />
                 <Button
                   onClick={handleSendMessage}
-                  disabled={!message.trim()}
-                  className="bg-[#2C6BED] hover:bg-[#1851B4] text-white border-0 shrink-0 h-10 w-10 sm:h-11 sm:w-11 rounded-xl disabled:opacity-50 disabled:cursor-not-allowed"
+                  disabled={!message.trim() || !hasVerifiedKey}
+                  className="bg-white hover:bg-zinc-200 text-zinc-950 shrink-0 h-10 w-10 rounded-lg disabled:opacity-40"
                   size="icon"
                 >
-                  <Send className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <Send className="w-4 h-4" />
                 </Button>
               </div>
             </div>

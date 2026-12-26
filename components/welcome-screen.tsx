@@ -1,15 +1,14 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { useStore } from '@/lib/store';
 import { generateRoomCode, validateRoomCode } from '@/lib/utils';
 import { CryptoService } from '@/lib/crypto';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { QRCodeGenerator } from '@/components/qr-code';
 import { InteractiveFeatures } from '@/components/interactive-features';
-import { Shield, Lock, Zap, Globe, ArrowRight, QrCode, Copy, Check, RefreshCw, Users } from 'lucide-react';
+import { Shield, Lock, Zap, Globe, ArrowRight, QrCode, Copy, Check, RefreshCw, Users, Loader2 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import toast from 'react-hot-toast';
 
@@ -18,156 +17,272 @@ export function WelcomeScreen() {
   const [roomName, setRoomName] = useState('');
   const [generatedRoom, setGeneratedRoom] = useState('');
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isHandshaking, setIsHandshaking] = useState(false);
   const [copiedPeerId, setCopiedPeerId] = useState(false);
   const [copiedRoom, setCopiedRoom] = useState(false);
-  const { p2pConnection, peerId, socket, setRoomCode: setStoreRoomCode, setRoomName: setStoreRoomName, setRemotePeerId, setSocket, setConnectionState, setRelayEncryptionKey, setIsEncrypted } = useStore();
 
-  const handleCreateRoom = () => {
-    const code = generateRoomCode();
-    const sessionName = roomName.trim() || `Session-${code}`;
-    setGeneratedRoom(code);
-    // DON'T set store roomCode yet - wait for peer to join
-    setStoreRoomName(sessionName);
-    
-    // Use existing authenticated socket from store
+  const localKeyPairRef = useRef<CryptoKeyPair | null>(null);
+  const localPublicKeyB64Ref = useRef<string | null>(null);
+  const activeRoomRef = useRef<string>('');
+  const activeSessionNameRef = useRef<string>('');
+  const remotePeerRef = useRef<string>('');
+  const handshakeDoneRef = useRef<boolean>(false);
+  const joinTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const {
+    peerId,
+    socket,
+    setRoomCode: setStoreRoomCode,
+    setRoomName: setStoreRoomName,
+    setRemotePeerId,
+    setConnectionState,
+    setTransportMode,
+    setRelayEncryptionKey,
+    setKeyFingerprint,
+    setKeyExchangeState,
+    setIsEncrypted,
+  } = useStore();
+
+  const clearJoinTimeout = useCallback(() => {
+    if (joinTimeoutRef.current) {
+      clearTimeout(joinTimeoutRef.current);
+      joinTimeoutRef.current = null;
+    }
+  }, []);
+
+  const prepareLocalKeyPair = useCallback(async () => {
+    if (!CryptoService.isCryptoAvailable()) {
+      throw new Error('Web Crypto API is unavailable. Use HTTPS or localhost.');
+    }
+    const keyPair = await CryptoService.generateECDHKeyPair();
+    if (!keyPair) {
+      throw new Error('Failed to generate ECDH P-384 key pair.');
+    }
+    const publicKeyB64 = await CryptoService.exportPublicKey(keyPair.publicKey);
+    localKeyPairRef.current = keyPair;
+    localPublicKeyB64Ref.current = publicKeyB64;
+    handshakeDoneRef.current = false;
+    setKeyExchangeState('pending');
+    return publicKeyB64;
+  }, [setKeyExchangeState]);
+
+  const sendPublicKey = useCallback(
+    async (targetRoom: string) => {
+      if (!socket) return;
+      const pubB64 = localPublicKeyB64Ref.current || (await prepareLocalKeyPair());
+      socket.emit('key-exchange', {
+        roomCode: targetRoom,
+        publicKey: pubB64,
+        peerId,
+      });
+    },
+    [socket, peerId, prepareLocalKeyPair]
+  );
+
+  // Bind socket listeners cleanly once per mount/socket
+  useEffect(() => {
+    if (!socket) return;
+
+    const handleRoomCreated = ({ roomCode: createdCode }: { roomCode: string }) => {
+      toast.success(`Room ${createdCode} created. Waiting for peer...`);
+    };
+
+    const handlePeerJoined = async ({ peerId: joinedPeerId }: { peerId: string }) => {
+      try {
+        remotePeerRef.current = joinedPeerId;
+        setRemotePeerId(joinedPeerId);
+        setIsHandshaking(true);
+        toast('Peer joined. Running ECDH P-384 key exchange...');
+        await sendPublicKey(activeRoomRef.current);
+      } catch (err: any) {
+        setKeyExchangeState('failed');
+        setIsHandshaking(false);
+        toast.error(err?.message || 'Key exchange failed');
+      }
+    };
+
+    const handleRoomJoined = async ({
+      roomCode: joinedCode,
+      hostPeerId,
+    }: {
+      roomCode: string;
+      hostPeerId: string;
+    }) => {
+      clearJoinTimeout();
+      try {
+        activeRoomRef.current = joinedCode;
+        remotePeerRef.current = hostPeerId;
+        setRemotePeerId(hostPeerId);
+        setIsHandshaking(true);
+        toast('Joined room. Running ECDH P-384 key exchange...');
+        await sendPublicKey(joinedCode);
+      } catch (err: any) {
+        setKeyExchangeState('failed');
+        setIsConnecting(false);
+        setIsHandshaking(false);
+        toast.error(err?.message || 'Key exchange failed');
+      }
+    };
+
+    const handleKeyExchange = async ({
+      publicKey: remotePublicKeyB64,
+      peerId: senderPeerId,
+    }: {
+      publicKey: string;
+      peerId?: string;
+    }) => {
+      const targetRoom = activeRoomRef.current;
+      if (!targetRoom || !remotePublicKeyB64) return;
+      if (handshakeDoneRef.current) return;
+
+      try {
+        // Ensure we have our own ephemeral key pair (and echo our public key once if needed)
+        if (!localKeyPairRef.current || !localPublicKeyB64Ref.current) {
+          await prepareLocalKeyPair();
+          socket.emit('key-exchange', {
+            roomCode: targetRoom,
+            publicKey: localPublicKeyB64Ref.current,
+            peerId,
+          });
+        }
+
+        const remotePubKey = await CryptoService.importPublicKey(remotePublicKeyB64);
+        const sessionKey = await CryptoService.deriveSessionKeyHKDF(
+          localKeyPairRef.current!.privateKey,
+          remotePubKey,
+          targetRoom,
+          localPublicKeyB64Ref.current!,
+          remotePublicKeyB64
+        );
+        const fingerprint = await CryptoService.computeSafetyFingerprint(
+          localPublicKeyB64Ref.current!,
+          remotePublicKeyB64,
+          targetRoom
+        );
+
+        handshakeDoneRef.current = true;
+        if (senderPeerId && !remotePeerRef.current) {
+          remotePeerRef.current = senderPeerId;
+          setRemotePeerId(senderPeerId);
+        }
+
+        setRelayEncryptionKey(sessionKey);
+        setKeyFingerprint(fingerprint);
+        setKeyExchangeState('verified');
+        setIsEncrypted(true);
+        setTransportMode('relay-e2ee');
+        setConnectionState('connected');
+        setStoreRoomName(activeSessionNameRef.current || `Session-${targetRoom}`);
+        setIsConnecting(false);
+        setIsHandshaking(false);
+
+        // Zero references to local key pair after deriving non-extractable session key
+        localKeyPairRef.current = null;
+        localPublicKeyB64Ref.current = null;
+
+        toast.success('E2E encryption established (ECDH P-384 + AES-256-GCM)');
+        setStoreRoomCode(targetRoom);
+      } catch (err) {
+        console.error('[E2E] ECDH key exchange failed:', err);
+        setKeyExchangeState('failed');
+        setIsConnecting(false);
+        setIsHandshaking(false);
+        toast.error('Secure key exchange failed. Please retry.');
+      }
+    };
+
+    const handleRoomError = ({ message }: { message: string }) => {
+      clearJoinTimeout();
+      setIsConnecting(false);
+      setIsHandshaking(false);
+      toast.error(message);
+    };
+
+    socket.on('room-created', handleRoomCreated);
+    socket.on('peer-joined', handlePeerJoined);
+    socket.on('room-joined', handleRoomJoined);
+    socket.on('key-exchange', handleKeyExchange);
+    socket.on('room-error', handleRoomError);
+
+    return () => {
+      clearJoinTimeout();
+      socket.off('room-created', handleRoomCreated);
+      socket.off('peer-joined', handlePeerJoined);
+      socket.off('room-joined', handleRoomJoined);
+      socket.off('key-exchange', handleKeyExchange);
+      socket.off('room-error', handleRoomError);
+    };
+  }, [
+    socket,
+    peerId,
+    clearJoinTimeout,
+    prepareLocalKeyPair,
+    sendPublicKey,
+    setConnectionState,
+    setIsEncrypted,
+    setKeyExchangeState,
+    setKeyFingerprint,
+    setRelayEncryptionKey,
+    setRemotePeerId,
+    setStoreRoomCode,
+    setStoreRoomName,
+    setTransportMode,
+  ]);
+
+  const handleCreateRoom = async () => {
     if (!socket) {
-      toast.error('Not connected to server. Please refresh.');
+      toast.error('Not connected to signaling server. Please refresh.');
       return;
     }
-    
-    console.log('[WelcomeScreen] Creating room with existing socket');
-    console.log('[WelcomeScreen] Emitting create-room event:', { roomCode: code, peerId });
+
+    try {
+      await prepareLocalKeyPair();
+    } catch (err: any) {
+      toast.error(err?.message || 'Unable to initialize cryptography.');
+      return;
+    }
+
+    const code = generateRoomCode();
+    const sessionName = roomName.trim() || `Session-${code}`;
+    activeRoomRef.current = code;
+    activeSessionNameRef.current = sessionName;
+    setGeneratedRoom(code);
+    setStoreRoomName(sessionName);
+
     socket.emit('create-room', { roomCode: code, peerId });
-    
-    socket.on('room-created', ({ roomCode }) => {
-      console.log('[WelcomeScreen] Room created successfully:', roomCode);
-      toast.success(`Room ${roomCode} created! Waiting for peer...`);
-    });
-    
-    socket.on('peer-joined', async ({ peerId: remotePeerId }) => {
-      console.log('[WelcomeScreen] Peer joined! Remote peer ID:', remotePeerId);
-      toast.success('Peer joined! Starting chat...');
-      setRemotePeerId(remotePeerId);
-      
-      // Derive E2E encryption key from room code for relay mode
-      console.log('[WelcomeScreen] Deriving relay E2E encryption key...');
-      const encryptionKey = await CryptoService.deriveKeyFromRoomCode(code, peerId, remotePeerId);
-      if (encryptionKey) {
-        setRelayEncryptionKey(encryptionKey);
-        setIsEncrypted(true);
-        console.log('[WelcomeScreen] ✅ Relay E2E encryption enabled');
-        toast.success('🔒 End-to-end encryption active');
-      } else {
-        console.warn('[WelcomeScreen] Failed to derive encryption key');
-        toast.error('Warning: Encryption not available');
-      }
-      
-      // Wait a moment to ensure state is updated before navigation
-      await new Promise(resolve => setTimeout(resolve, 100));
-      
-      // NOW set the roomCode to trigger navigation to chat
-      setStoreRoomCode(code);
-      
-      // Try P2P but don't wait for it - relay is primary connection method
-      if (p2pConnection) {
-        console.log('[WelcomeScreen] Attempting P2P (optional enhancement)...');
-        p2pConnection.connect(remotePeerId).catch(() => {
-          console.log('[WelcomeScreen] P2P failed, relay mode active');
-        });
-      }
-      // Mark as connected since relay is available
-      setConnectionState('connected');
-    });
-    
-    socket.on('room-error', ({ message }) => {
-      console.error('[WelcomeScreen] Room error:', message);
-      toast.error(message);
-    });
   };
 
   const handleJoinRoom = async () => {
     const code = roomCode.toUpperCase().trim();
-    
+
     if (!validateRoomCode(code)) {
       toast.error('Please enter a valid 6-character room code');
+      return;
+    }
+
+    if (!socket) {
+      toast.error('Not connected to signaling server. Please refresh.');
       return;
     }
 
     setIsConnecting(true);
 
     try {
-      // Use existing authenticated socket from store
-      if (!socket) {
-        toast.error('Not connected to server. Please refresh.');
-        setIsConnecting(false);
-        return;
-      }
-      
-      console.log('[WelcomeScreen] Joining room with existing socket');
-      console.log('[WelcomeScreen] Emitting join-room event:', { roomCode: code, peerId });
+      await prepareLocalKeyPair();
+      activeRoomRef.current = code;
+      activeSessionNameRef.current = roomName.trim() || `Session-${code}`;
       socket.emit('join-room', { roomCode: code, peerId });
-      
-      socket.on('room-joined', async ({ roomCode, hostPeerId }) => {
-        console.log('[WelcomeScreen] Successfully joined room:', roomCode, 'Host peer:', hostPeerId);
-        console.log('[WelcomeScreen] Local peerId:', peerId);
-        console.log('[WelcomeScreen] CryptoService available:', typeof CryptoService !== 'undefined');
-        const sessionName = roomName.trim() || `Session-${roomCode}`;
-        toast.success(`Joined room ${roomCode}! Connected via relay`);
-        
-        // Derive E2E encryption key from room code for relay mode
-        console.log('[WelcomeScreen] About to derive encryption key with:', { roomCode, peerId, hostPeerId });
-        console.log('[WelcomeScreen] Deriving relay E2E encryption key...');
-        const encryptionKey = await CryptoService.deriveKeyFromRoomCode(roomCode, peerId, hostPeerId);
-        console.log('[WelcomeScreen] Encryption key result:', encryptionKey ? 'SUCCESS' : 'NULL');
-        
-        if (encryptionKey) {
-          console.log('[WelcomeScreen] Setting encryption key in store...');
-          setRelayEncryptionKey(encryptionKey);
-          setIsEncrypted(true);
-          console.log('[WelcomeScreen] ✅ Relay E2E encryption enabled');
-          toast.success('🔒 End-to-end encryption active');
-        } else {
-          console.error('[WelcomeScreen] ❌ Failed to derive encryption key - key is null');
-          toast.error('Warning: Encryption not available');
-        }
-        
-        // Wait a moment to ensure state is updated before navigation
-        await new Promise(resolve => setTimeout(resolve, 100));
-        
-        setStoreRoomCode(roomCode);
-        setStoreRoomName(sessionName);
-        setRemotePeerId(hostPeerId);
-        console.log('[WelcomeScreen] Set remote peer ID:', hostPeerId);
-        
-        // Try P2P but don't wait for it (optional enhancement)
-        if (p2pConnection) {
-          console.log('[WelcomeScreen] Attempting P2P (optional enhancement)...');
-          p2pConnection.connect(hostPeerId).catch(() => {
-            console.log('[WelcomeScreen] P2P failed, relay mode active');
-          });
-        }
-        
-        // Mark as connected since relay is available
-        setConnectionState('connected');
-        setIsConnecting(false);
-      });
-      
-      socket.on('room-error', ({ message }) => {
-        console.error('[WelcomeScreen] Room error:', message);
-        toast.error(message);
-        setIsConnecting(false);
-      });
-      
-      // Timeout after 10 seconds
-      setTimeout(() => {
-        if (isConnecting) {
-          toast.error('Connection timeout. Please try again.');
+
+      clearJoinTimeout();
+      joinTimeoutRef.current = setTimeout(() => {
+        if (!handshakeDoneRef.current) {
+          toast.error('Connection timeout. Please check the room code and try again.');
           setIsConnecting(false);
+          setIsHandshaking(false);
         }
-      }, 10000);
-      
-    } catch (error) {
-      toast.error('Failed to connect to room');
+      }, 12000);
+    } catch (error: any) {
+      toast.error(error?.message || 'Failed to initialize secure room join');
       setIsConnecting(false);
     }
   };
@@ -178,7 +293,7 @@ export function WelcomeScreen() {
       setCopiedPeerId(true);
       toast.success('Peer ID copied!');
       setTimeout(() => setCopiedPeerId(false), 2000);
-    } catch (error) {
+    } catch {
       toast.error('Failed to copy');
     }
   };
@@ -189,400 +304,276 @@ export function WelcomeScreen() {
       setCopiedRoom(true);
       toast.success('Room code copied!');
       setTimeout(() => setCopiedRoom(false), 2000);
-    } catch (error) {
+    } catch {
       toast.error('Failed to copy');
     }
   };
 
   const handleResetRoom = () => {
+    if (socket && generatedRoom) {
+      socket.emit('leave-room', { roomCode: generatedRoom, peerId });
+    }
+    activeRoomRef.current = '';
+    handshakeDoneRef.current = false;
+    localKeyPairRef.current = null;
+    localPublicKeyB64Ref.current = null;
     setGeneratedRoom('');
     setRoomCode('');
+    setIsHandshaking(false);
+    setKeyExchangeState('idle');
     toast('Ready to create a new room');
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-6 pt-24 relative overflow-hidden">
-      {/* Animated background particles */}
-      <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        {[...Array(20)].map((_, i) => (
-          <motion.div
-            key={i}
-            className="absolute w-2 h-2 bg-[#2C6BED] rounded-full"
-            initial={{ 
-              x: Math.random() * window.innerWidth, 
-              y: Math.random() * window.innerHeight,
-              opacity: 0.3
-            }}
-            animate={{
-              x: Math.random() * window.innerWidth,
-              y: Math.random() * window.innerHeight,
-              opacity: [0.3, 0.6, 0.3]
-            }}
-            transition={{
-              duration: 10 + Math.random() * 10,
-              repeat: Infinity,
-              ease: "linear"
-            }}
-          />
-        ))}
-      </div>
+    <div className="min-h-screen bg-[#09090b] text-zinc-100 relative overflow-hidden">
+      {/* Subtle top ambient light */}
+      <div
+        className="pointer-events-none fixed inset-0"
+        style={{
+          background:
+            'radial-gradient(800px circle at 50% -10%, rgba(59, 130, 246, 0.07), transparent 60%)',
+        }}
+      />
 
-      {/* Gradient orbs */}
-      <motion.div
-        className="absolute top-20 left-10 w-72 h-72 bg-[#2C6BED]/20 rounded-full blur-3xl"
-        animate={{
-          scale: [1, 1.2, 1],
-          opacity: [0.3, 0.5, 0.3]
-        }}
-        transition={{
-          duration: 8,
-          repeat: Infinity,
-          ease: "easeInOut"
-        }}
-      />
-      <motion.div
-        className="absolute bottom-20 right-10 w-96 h-96 bg-purple-500/20 rounded-full blur-3xl"
-        animate={{
-          scale: [1.2, 1, 1.2],
-          opacity: [0.2, 0.4, 0.2]
-        }}
-        transition={{
-          duration: 10,
-          repeat: Infinity,
-          ease: "easeInOut"
-        }}
-      />
-      
-      <div className="w-full max-w-6xl relative z-10">
+      <div className="relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-16 pb-20">
         {/* Header */}
         <motion.div
-          initial={{ opacity: 0, y: -20 }}
+          initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
-          className="text-center mb-12"
+          transition={{ duration: 0.3 }}
+          className="text-center mb-10"
         >
-          <motion.div 
-            className="inline-flex items-center justify-center w-20 h-20 bg-gradient-to-br from-[#2C6BED] to-[#1851B4] rounded-2xl mb-6 shadow-lg shadow-[#2C6BED]/50"
-            animate={{
-              boxShadow: [
-                "0 10px 30px rgba(44, 107, 237, 0.3)",
-                "0 10px 40px rgba(44, 107, 237, 0.6)",
-                "0 10px 30px rgba(44, 107, 237, 0.3)"
-              ]
-            }}
-            transition={{
-              duration: 2,
-              repeat: Infinity,
-              ease: "easeInOut"
-            }}
-          >
-            <Shield className="w-10 h-10 text-white" />
-          </motion.div>
-          <motion.h1 
-            className="text-5xl md:text-6xl font-bold text-slate-900 dark:text-white mb-4"
-            animate={{
-              textShadow: [
-                "0 0 20px rgba(44, 107, 237, 0)",
-                "0 0 20px rgba(44, 107, 237, 0.3)",
-                "0 0 20px rgba(44, 107, 237, 0)"
-              ]
-            }}
-            transition={{
-              duration: 3,
-              repeat: Infinity,
-              ease: "easeInOut"
-            }}
-          >
-            Secure<span className="text-[#2C6BED]">P2P</span>
-          </motion.h1>
-          <p className="text-xl text-slate-600 dark:text-slate-400 mb-6">
-            End-to-End Encrypted Data Exchange
+          <div className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-zinc-900 border border-white/[0.1] mb-4">
+            <Shield className="w-5 h-5 text-blue-400" strokeWidth={1.75} />
+          </div>
+          <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight text-white">
+            SecureP2P
+          </h1>
+          <p className="text-sm sm:text-base text-zinc-400 mt-1.5">
+            Create or join an end-to-end encrypted session
           </p>
-          <div className="inline-flex items-center gap-2 glass-dark px-6 py-3 rounded-xl border border-[#2C6BED]/30">
-            <p className="text-sm text-slate-600 dark:text-slate-400 font-medium">Your Peer ID:</p>
-            <code className="text-[#2C6BED] dark:text-[#2C6BED] font-mono font-semibold">{peerId.substring(0, 12)}...</code>
-            <Button
+
+          {/* Compact Peer ID pill */}
+          <div className="mt-5 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[#111113] border border-white/[0.08] text-xs">
+            <span className={`w-1.5 h-1.5 rounded-full ${socket?.connected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+            <span className="text-zinc-500">Peer ID</span>
+            <code className="font-mono text-zinc-200">{peerId ? `${peerId.substring(0, 12)}...` : '—'}</code>
+            <button
+              type="button"
               onClick={handleCopyPeerId}
-              size="sm"
-              variant="ghost"
-              className="h-8 w-8 p-0 hover:bg-[#2C6BED]/20"
+              className="text-zinc-500 hover:text-zinc-200 transition-colors ml-0.5"
+              aria-label="Copy Peer ID"
             >
               {copiedPeerId ? (
-                <Check className="w-4 h-4 text-green-600 dark:text-green-400" />
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
               ) : (
-                <Copy className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                <Copy className="w-3.5 h-3.5" />
               )}
-            </Button>
+            </button>
           </div>
         </motion.div>
 
-        {/* Features */}
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.1 }}
-          className="grid md:grid-cols-4 gap-4 mb-12"
-        >
-          {[
-            { icon: Lock, title: 'E2E Encrypted', desc: 'AES-256-GCM', color: 'from-[#2C6BED] to-[#1851B4]' },
-            { icon: Zap, title: 'Direct P2P', desc: 'WebRTC', color: 'from-yellow-500 to-orange-500' },
-            { icon: Globe, title: 'No Servers', desc: 'Zero-knowledge', color: 'from-green-500 to-emerald-500' },
-            { icon: Shield, title: 'Secure', desc: 'ECDH Key Exchange', color: 'from-purple-500 to-pink-500' },
-          ].map((feature, i) => (
-            <motion.div
-              key={i}
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{ delay: 0.2 + i * 0.1 }}
-              whileHover={{ 
-                scale: 1.05,
-                boxShadow: "0 20px 40px rgba(44, 107, 237, 0.3)"
-              }}
-              className="glass-dark rounded-xl p-6 text-center transition-all cursor-pointer border border-[#2C6BED]/20 hover:border-[#2C6BED]/50"
-            >
-              <motion.div
-                className={`w-12 h-12 mx-auto mb-3 rounded-lg bg-gradient-to-br ${feature.color} flex items-center justify-center`}
-                animate={{
-                  rotate: [0, 5, -5, 0]
-                }}
-                transition={{
-                  duration: 4,
-                  repeat: Infinity,
-                  ease: "easeInOut",
-                  delay: i * 0.5
-                }}
-              >
-                <feature.icon className="w-6 h-6 text-white" />
-              </motion.div>
-              <h3 className="font-semibold text-slate-900 dark:text-white mb-1">{feature.title}</h3>
-              <p className="text-xs text-slate-600 dark:text-slate-400">{feature.desc}</p>
-            </motion.div>
-          ))}
-        </motion.div>
-
         {/* Main Action Cards */}
-        <div className="grid md:grid-cols-2 gap-8">
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, delay: 0.05 }}
+          className="grid md:grid-cols-2 gap-5 mb-10"
+        >
           {/* Create Room */}
-          <motion.div
-            initial={{ opacity: 0, x: -20 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ delay: 0.3 }}
-          >
-            <Card className="glass-dark h-full shadow-xl">
-              <CardHeader>
-                <CardTitle className="text-slate-900 dark:text-white flex items-center gap-2">
-                  <QrCode className="w-6 h-6 text-blue-600 dark:text-blue-400" />
-                  Create Room
-                </CardTitle>
-                <CardDescription className="text-slate-600 dark:text-slate-400">
-                  Start a new secure session
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                {!generatedRoom ? (
-                  <>
+          <div className="bg-[#111113] border border-white/[0.08] rounded-2xl p-6 flex flex-col">
+            <div className="flex items-start gap-3 mb-5">
+              <div className="w-9 h-9 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center justify-center shrink-0">
+                <QrCode className="w-4 h-4 text-blue-400" strokeWidth={1.75} />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-white">Create room</h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Generate a one-time code to negotiate ECDH P-384 keys
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3 flex-1 flex flex-col justify-between">
+              {!generatedRoom ? (
+                <>
+                  <div className="space-y-1.5">
+                    <label htmlFor="create-session-name" className="text-xs font-medium text-zinc-400">
+                      Session name <span className="text-zinc-600">(optional)</span>
+                    </label>
                     <Input
-                      placeholder="Session name (optional)"
+                      id="create-session-name"
+                      placeholder="e.g. Design review"
                       value={roomName}
                       onChange={(e) => setRoomName(e.target.value)}
-                      className="h-12"
+                      className="h-10 bg-zinc-950/80 border-white/[0.09] text-white placeholder:text-zinc-600 rounded-lg text-sm focus-visible:ring-1 focus-visible:ring-blue-500/60 focus-visible:border-blue-500/60 focus-visible:ring-offset-0"
                     />
-                    <Button
-                      onClick={handleCreateRoom}
-                      className="w-full h-12 bg-gradient-to-r from-[#2C6BED] to-[#1851B4] hover:from-[#1851B4] hover:to-[#2C6BED] text-white font-semibold shadow-lg shadow-[#2C6BED]/30 relative overflow-hidden group"
-                      size="lg"
-                    >
-                      <motion.div
-                        className="absolute inset-0 bg-white/20"
-                        initial={{ x: '-100%' }}
-                        whileHover={{ x: '100%' }}
-                        transition={{ duration: 0.5 }}
-                      />
-                      <span className="relative z-10 flex items-center justify-center">
-                        Generate Room Code
-                        <ArrowRight className="w-5 h-5 ml-2" />
-                      </span>
-                    </Button>
-                  </>
-                ) : (
-                  <div className="space-y-4">
-                    <div className="glass rounded-xl p-6 text-center border-2 border-[#2C6BED] shadow-xl shadow-[#2C6BED]/30 relative overflow-hidden">
-                      <motion.div
-                        className="absolute inset-0 bg-gradient-to-r from-transparent via-white/10 to-transparent"
-                        animate={{
-                          x: ['-100%', '100%']
-                        }}
-                        transition={{
-                          duration: 3,
-                          repeat: Infinity,
-                          ease: "linear"
-                        }}
-                      />
-                      <p className="text-sm text-slate-600 dark:text-slate-400 mb-2">Room Code</p>
-                      <motion.p 
-                        className="text-4xl font-bold text-[#2C6BED] tracking-widest mb-4 font-mono relative z-10"
-                        animate={{
-                          scale: [1, 1.05, 1]
-                        }}
-                        transition={{
-                          duration: 2,
-                          repeat: Infinity,
-                          ease: "easeInOut"
-                        }}
-                      >
-                        {generatedRoom}
-                      </motion.p>
-                      <Button
-                        onClick={handleCopyRoomCode}
-                        variant="outline"
-                        size="sm"
-                        className="border-[#2C6BED]/30 hover:border-[#2C6BED] hover:bg-[#2C6BED]/10 relative z-10"
-                      >
-                        {copiedRoom ? (
-                          <>
-                            <Check className="w-4 h-4 mr-2" />
-                            Copied!
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-4 h-4 mr-2" />
-                            Copy Code
-                          </>
-                        )}
-                      </Button>
-                    </div>
-                    
-                    <QRCodeGenerator value={generatedRoom} />
-                    
-                    <div className="flex items-center gap-3">
-                      <div className="flex-1 h-px bg-slate-200 dark:bg-slate-700"></div>
-                      <span className="text-xs text-slate-500 dark:text-slate-400">Share with peer</span>
-                      <div className="flex-1 h-px bg-slate-200 dark:bg-slate-700"></div>
-                    </div>
-                    
-                    <Button
-                      onClick={handleResetRoom}
-                      variant="outline"
-                      className="w-full"
-                    >
-                      <RefreshCw className="w-4 h-4 mr-2" />
-                      Create New Room
-                    </Button>
-                    
-                    <div className="glass bg-blue-50 dark:bg-blue-900/20 rounded-lg p-4 border border-[#2C6BED]/30">
-                      <div className="flex items-center gap-2">
-                        <motion.div 
-                          className="w-2 h-2 bg-[#2C6BED] rounded-full"
-                          animate={{
-                            scale: [1, 1.5, 1],
-                            opacity: [1, 0.5, 1]
-                          }}
-                          transition={{
-                            duration: 1.5,
-                            repeat: Infinity,
-                            ease: "easeInOut"
-                          }}
-                        />
-                        <p className="text-sm text-blue-900 dark:text-blue-100 font-medium">
-                          Waiting for peer to join...
-                        </p>
-                      </div>
-                    </div>
                   </div>
-                )}
-              </CardContent>
-            </Card>
-          </motion.div>
-
-          {/* Join Room */}
-          <motion.div
-            initial={{ opacity: 0, x: 20 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ delay: 0.4 }}
-          >
-            <Card className="glass-dark h-full shadow-xl">
-              <CardHeader>
-                <CardTitle className="text-slate-900 dark:text-white flex items-center gap-2">
-                  <Users className="w-6 h-6 text-green-600 dark:text-green-400" />
-                  Join Room
-                </CardTitle>
-                <CardDescription className="text-slate-600 dark:text-slate-400">
-                  Connect to an existing session
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="space-y-3">
-                  <Input
-                    placeholder="Session name (optional)"
-                    value={roomName}
-                    onChange={(e) => setRoomName(e.target.value)}
-                    className="h-12"
-                    disabled={isConnecting}
-                  />
-                  <Input
-                    placeholder="Enter room code"
-                    value={roomCode}
-                    onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
-                    maxLength={6}
-                    className="h-14 text-center text-2xl tracking-widest font-mono font-bold"
-                    disabled={isConnecting}
-                  />
+                  <Button
+                    onClick={handleCreateRoom}
+                    className="w-full h-10 bg-white hover:bg-zinc-200 text-zinc-950 font-medium text-sm rounded-lg transition-colors mt-3"
+                  >
+                    Generate room code
+                    <ArrowRight className="w-4 h-4 ml-2" />
+                  </Button>
+                </>
+              ) : (
+                <div className="space-y-4">
+                  <div className="rounded-xl bg-zinc-950/80 border border-white/[0.08] p-5 text-center">
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">
+                      Room code
+                    </p>
+                    <p className="text-3xl font-semibold text-white tracking-[0.25em] font-mono mb-3">
+                      {generatedRoom}
+                    </p>
                     <Button
-                      onClick={handleJoinRoom}
-                      disabled={roomCode.length !== 6 || isConnecting}
-                      className="w-full h-12 bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-700 hover:to-emerald-700 text-white font-semibold shadow-lg shadow-green-500/30 relative overflow-hidden group"
-                      size="lg"
+                      onClick={handleCopyRoomCode}
+                      variant="outline"
+                      size="sm"
+                      className="h-8 bg-zinc-900 border-white/[0.1] hover:bg-zinc-800 text-zinc-200 text-xs"
                     >
-                      <motion.div
-                        className="absolute inset-0 bg-white/20"
-                        initial={{ x: '-100%' }}
-                        whileHover={{ x: '100%' }}
-                        transition={{ duration: 0.5 }}
-                      />
-                      {isConnecting ? (
+                      {copiedRoom ? (
                         <>
-                          <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" />
-                          Connecting...
+                          <Check className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
+                          Copied
                         </>
                       ) : (
                         <>
-                          Connect Securely
-                          <Lock className="w-5 h-5 ml-2" />
+                          <Copy className="w-3.5 h-3.5 mr-1.5" />
+                          Copy code
                         </>
                       )}
                     </Button>
-                </div>
-                <div className="glass bg-green-50 dark:bg-green-900/20 rounded-lg p-4 border border-green-200 dark:border-green-800">
-                  <p className="text-sm text-green-900 dark:text-green-100 text-center">
-                    Enter the 6-digit code from your peer
-                  </p>
-                </div>
-              </CardContent>
-            </Card>
-          </motion.div>
-        </div>
+                  </div>
 
-        {/* Interactive Features */}
+                  <QRCodeGenerator value={generatedRoom} />
+
+                  <div className="flex items-center justify-between gap-3 pt-1">
+                    <div className="flex items-center gap-2 text-xs text-zinc-400">
+                      <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
+                      {isHandshaking ? 'Exchanging ECDH keys...' : 'Waiting for peer...'}
+                    </div>
+                    <Button
+                      onClick={handleResetRoom}
+                      variant="ghost"
+                      size="sm"
+                      className="h-8 text-xs text-zinc-400 hover:text-white hover:bg-zinc-800"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                      New room
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Join Room */}
+          <div className="bg-[#111113] border border-white/[0.08] rounded-2xl p-6 flex flex-col">
+            <div className="flex items-start gap-3 mb-5">
+              <div className="w-9 h-9 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 text-emerald-400" strokeWidth={1.75} />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-white">Join room</h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Enter a 6-character code from your peer
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3 flex-1 flex flex-col justify-between">
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="join-session-name" className="text-xs font-medium text-zinc-400">
+                    Session name <span className="text-zinc-600">(optional)</span>
+                  </label>
+                  <Input
+                    id="join-session-name"
+                    placeholder="e.g. Project handoff"
+                    value={roomName}
+                    onChange={(e) => setRoomName(e.target.value)}
+                    className="h-10 bg-zinc-950/80 border-white/[0.09] text-white placeholder:text-zinc-600 rounded-lg text-sm focus-visible:ring-1 focus-visible:ring-emerald-500/50 focus-visible:border-emerald-500/50 focus-visible:ring-offset-0"
+                    disabled={isConnecting}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="join-room-code" className="text-xs font-medium text-zinc-400">
+                    Room code
+                  </label>
+                  <Input
+                    id="join-room-code"
+                    placeholder="XXXXXX"
+                    value={roomCode}
+                    onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
+                    maxLength={6}
+                    className="h-11 bg-zinc-950/80 border-white/[0.09] text-white placeholder:text-zinc-700 rounded-lg text-center text-lg tracking-[0.3em] font-mono font-semibold focus-visible:ring-1 focus-visible:ring-emerald-500/50 focus-visible:border-emerald-500/50 focus-visible:ring-offset-0"
+                    disabled={isConnecting}
+                  />
+                </div>
+              </div>
+
+              <Button
+                onClick={handleJoinRoom}
+                disabled={roomCode.length !== 6 || isConnecting}
+                className="w-full h-10 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-sm rounded-lg transition-colors disabled:opacity-40 mt-3"
+              >
+                {isConnecting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                    {isHandshaking ? 'Exchanging keys...' : 'Connecting...'}
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5 mr-2" />
+                    Connect securely
+                  </>
+                )}
+              </Button>
+            </div>
+          </div>
+        </motion.div>
+
+        {/* Honest Feature Strip */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, delay: 0.1 }}
+          className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-10"
+        >
+          {[
+            { icon: Lock, title: 'AES-256-GCM', desc: 'Messages, files & screen' },
+            { icon: Shield, title: 'ECDH P-384', desc: 'Ephemeral key exchange' },
+            { icon: Zap, title: 'HKDF-SHA-256', desc: 'Non-extractable keys' },
+            { icon: Globe, title: 'Zero Knowledge', desc: 'Relay sees ciphertext only' },
+          ].map(({ icon: Icon, title, desc }) => (
+            <div
+              key={title}
+              className="flex items-center gap-3 px-4 py-3 rounded-xl bg-[#111113]/70 border border-white/[0.06]"
+            >
+              <Icon className="w-4 h-4 text-zinc-400 shrink-0" strokeWidth={1.75} />
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-zinc-200 truncate">{title}</p>
+                <p className="text-[11px] text-zinc-500 truncate">{desc}</p>
+              </div>
+            </div>
+          ))}
+        </motion.div>
+
+        {/* Real Telemetry & Network Architecture */}
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
-          transition={{ delay: 0.6 }}
-          className="mt-12"
+          transition={{ duration: 0.4, delay: 0.15 }}
         >
           <InteractiveFeatures />
         </motion.div>
 
-        {/* Security Info */}
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ delay: 0.7 }}
-          className="mt-8 text-center text-sm text-slate-600 dark:text-slate-400"
-        >
-          <p className="flex items-center justify-center gap-2">
-            <Shield className="w-4 h-4 text-green-600 dark:text-green-400" />
-            <span>Encrypted E2E • No Server Storage • Open Source</span>
-          </p>
-        </motion.div>
+        {/* Footer */}
+        <div className="mt-10 pt-6 border-t border-white/[0.06] flex items-center justify-center gap-2 text-xs text-zinc-500">
+          <Shield className="w-3.5 h-3.5 text-emerald-500/80" />
+          <span>ECDH P-384 &middot; AES-256-GCM &middot; Zero-Knowledge Relay</span>
+        </div>
       </div>
     </div>
   );

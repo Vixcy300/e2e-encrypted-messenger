@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { motion } from 'framer-motion';
 import { Download, Copy, Check } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import toast from 'react-hot-toast';
@@ -12,7 +11,7 @@ interface QRCodeGeneratorProps {
   size?: number;
 }
 
-export function QRCodeGenerator({ value, size = 200 }: QRCodeGeneratorProps) {
+export function QRCodeGenerator({ value, size = 180 }: QRCodeGeneratorProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [copied, setCopied] = useState(false);
 
@@ -25,8 +24,8 @@ export function QRCodeGenerator({ value, size = 200 }: QRCodeGeneratorProps) {
           width: size,
           margin: 2,
           color: {
-            dark: '#00ff41',
-            light: '#000000',
+            dark: '#09090b',
+            light: '#ffffff',
           },
         },
         (error) => {
@@ -66,44 +65,20 @@ export function QRCodeGenerator({ value, size = 200 }: QRCodeGeneratorProps) {
   }
 
   return (
-    <motion.div
-      initial={{ opacity: 0, scale: 0.9 }}
-      animate={{ opacity: 1, scale: 1 }}
-      className="space-y-3"
-    >
-      <div className="flex justify-center p-4 bg-black border border-green-500 rounded-lg shadow-[0_0_30px_rgba(0,255,65,0.3)]">
-        <canvas ref={canvasRef} />
+    <div className="space-y-2.5">
+      <div className="flex justify-center p-3 bg-white rounded-xl border border-white/10">
+        <canvas ref={canvasRef} className="rounded-md" />
       </div>
-      
-      <div className="grid grid-cols-2 gap-2">
-        <Button
-          onClick={handleCopyCode}
-          variant="outline"
-          size="sm"
-          className="border-cyan-500 text-cyan-400 hover:bg-cyan-500/20 font-mono"
-        >
-          {copied ? (
-            <>
-              <Check className="w-4 h-4 mr-1" />
-              [COPIED]
-            </>
-          ) : (
-            <>
-              <Copy className="w-4 h-4 mr-1" />
-              [COPY]
-            </>
-          )}
-        </Button>
-        <Button
-          onClick={handleDownloadQR}
-          variant="outline"
-          size="sm"
-          className="border-green-500 text-green-400 hover:bg-green-500/20 font-mono"
-        >
-          <Download className="w-4 h-4 mr-1" />
-          [DOWNLOAD]
-        </Button>
-      </div>
-    </motion.div>
+
+      <Button
+        onClick={handleDownloadQR}
+        variant="outline"
+        size="sm"
+        className="w-full h-8 bg-zinc-900 border-white/[0.1] hover:bg-zinc-800 text-zinc-200 text-xs"
+      >
+        <Download className="w-3.5 h-3.5 mr-1.5" />
+        Download QR
+      </Button>
+    </div>
   );
 }

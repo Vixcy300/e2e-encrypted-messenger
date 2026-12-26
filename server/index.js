@@ -4,6 +4,7 @@ const { Server } = require('socket.io');
 const { PeerServer } = require('peer');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
 const cors = require('cors');
@@ -12,8 +13,35 @@ const path = require('path');
 
 const PORT = process.env.PORT || 3001;
 const PEER_PORT = process.env.PEER_PORT || 9000;
-const JWT_SECRET = process.env.JWT_SECRET || 'secure-p2p-secret-change-in-production-' + Math.random().toString(36);
 const USERS_DB_PATH = path.join(__dirname, 'users.json');
+const JWT_SECRET_PATH = path.join(__dirname, '.jwt_secret');
+
+function loadOrCreateJwtSecret() {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 32) {
+    return process.env.JWT_SECRET;
+  }
+  try {
+    if (fs.existsSync(JWT_SECRET_PATH)) {
+      const existing = fs.readFileSync(JWT_SECRET_PATH, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(48).toString('hex');
+    fs.writeFileSync(JWT_SECRET_PATH, generated, { mode: 0o600 });
+    return generated;
+  } catch (err) {
+    return crypto.randomBytes(48).toString('hex');
+  }
+}
+
+const JWT_SECRET = loadOrCreateJwtSecret();
+
+function isValidRoomCode(code) {
+  return typeof code === 'string' && /^[A-Z0-9]{6}$/.test(code);
+}
+
+function isAuthorizedInRoom(socket, roomCode) {
+  return isValidRoomCode(roomCode) && rooms.has(roomCode) && socket.rooms.has(roomCode);
+}
 
 const app = express();
 
@@ -110,7 +138,9 @@ function loadUsers() {
 
 function saveUsers(users) {
   try {
-    fs.writeFileSync(USERS_DB_PATH, JSON.stringify(users, null, 2));
+    const tmpPath = `${USERS_DB_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(users, null, 2));
+    fs.renameSync(tmpPath, USERS_DB_PATH);
   } catch (error) {
     console.error('Error saving users:', error);
   }
@@ -190,17 +220,17 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 8 characters' });
     }
 
-    // Check if user exists
-    if (users[cleanUsername]) {
+    // Check if user exists (prototype-pollution safe)
+    if (Object.prototype.hasOwnProperty.call(users, cleanUsername)) {
       return res.status(409).json({ error: 'Username already exists' });
     }
 
     // Hash password
     const hashedPassword = await bcrypt.hash(password, 12);
 
-    // Create user
+    // Create user with CSPRNG id
     const user = {
-      id: Math.random().toString(36).substring(2, 15),
+      id: crypto.randomBytes(12).toString('hex'),
       username: cleanUsername,
       email: cleanEmail,
       password: hashedPassword,
@@ -250,8 +280,8 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
     }
 
-    // Find user
-    const user = users[cleanUsername];
+    // Find user (prototype-pollution safe)
+    const user = Object.prototype.hasOwnProperty.call(users, cleanUsername) ? users[cleanUsername] : null;
     if (!user) {
       // Record failed attempt
       failedLogins.set(clientIp, { count: failedAttempts.count + 1, timestamp: Date.now() });
@@ -307,7 +337,7 @@ app.post('/api/auth/verify', apiLimiter, (req, res) => {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
 
-    const user = users[decoded.username];
+    const user = Object.prototype.hasOwnProperty.call(users, decoded.username) ? users[decoded.username] : null;
     if (!user) {
       return res.status(401).json({ error: 'User not found' });
     }
@@ -350,8 +380,11 @@ io.on('connection', (socket) => {
 
   // Create or join room
   socket.on('create-room', ({ roomCode, peerId }) => {
-    console.log(`Creating room: ${roomCode} for peer: ${peerId}`);
-    
+    if (!isValidRoomCode(roomCode) || typeof peerId !== 'string' || peerId.length < 8) {
+      socket.emit('room-error', { message: 'Invalid room code or peer ID' });
+      return;
+    }
+
     if (rooms.has(roomCode)) {
       socket.emit('room-error', { message: 'Room already exists' });
       return;
@@ -367,17 +400,20 @@ io.on('connection', (socket) => {
 
     peerToRoom.set(peerId, roomCode);
     socket.join(roomCode);
-    activeRooms++;
+    activeRooms = rooms.size;
 
     socket.emit('room-created', { roomCode, peerId });
     console.log(`Room created: ${roomCode}`);
   });
 
   socket.on('join-room', ({ roomCode, peerId }) => {
-    console.log(`Peer ${peerId} attempting to join room: ${roomCode}`);
-    
+    if (!isValidRoomCode(roomCode) || typeof peerId !== 'string' || peerId.length < 8) {
+      socket.emit('room-error', { message: 'Invalid room code or peer ID' });
+      return;
+    }
+
     const room = rooms.get(roomCode);
-    
+
     if (!room) {
       socket.emit('room-error', { message: 'Room not found' });
       return;
@@ -393,11 +429,23 @@ io.on('connection', (socket) => {
     peerToRoom.set(peerId, roomCode);
     socket.join(roomCode);
 
-    // Notify both peers
+    // Notify both peers so they can begin ECDH P-384 key exchange
     socket.emit('room-joined', { roomCode, peerId, hostPeerId: room.host });
     io.to(room.hostSocket).emit('peer-joined', { peerId });
 
     console.log(`Peer ${peerId} joined room: ${roomCode}`);
+  });
+
+  // ECDH P-384 public key exchange (server only forwards public keys, never sees private keys)
+  socket.on('key-exchange', ({ roomCode, publicKey, peerId }) => {
+    if (!isAuthorizedInRoom(socket, roomCode)) {
+      socket.emit('room-error', { message: 'Unauthorized room access' });
+      return;
+    }
+    if (typeof publicKey !== 'string' || publicKey.length < 64 || publicKey.length > 2048) {
+      return;
+    }
+    socket.to(roomCode).emit('key-exchange', { publicKey, peerId });
   });
 
   // Signal relay
@@ -419,55 +467,81 @@ io.on('connection', (socket) => {
     io.to(to).emit('ice-candidate', { candidate, from });
   });
 
-  // Typing indicator
+  // Typing indicator (room-authorized)
   socket.on('typing', ({ roomCode, isTyping }) => {
-    socket.to(roomCode).emit('typing', { isTyping });
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
+    socket.to(roomCode).emit('typing', { isTyping: Boolean(isTyping) });
   });
 
-  // Relay messages when P2P fails (fallback) - E2E encrypted
+  // Delivery / read acknowledgment (room-authorized)
+  socket.on('message-ack', ({ roomCode, messageId, status }) => {
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
+    if (typeof messageId !== 'string' || !['delivered', 'read'].includes(status)) return;
+    socket.to(roomCode).emit('message-ack', { messageId, status });
+  });
+
+  // Zero-knowledge relay messages - strictly requires E2E ciphertext + IV
   socket.on('relay-message', ({ roomCode, message, encrypted, iv }) => {
-    console.log(`Relaying ${encrypted ? 'encrypted' : 'plain text'} message in room ${roomCode}`);
-    socket.to(roomCode).emit('relay-message', { message, encrypted, iv });
+    if (!isAuthorizedInRoom(socket, roomCode)) {
+      socket.emit('relay-error', { message: 'Unauthorized room access' });
+      return;
+    }
+    if (!encrypted || typeof iv !== 'string' || !iv || !message || typeof message.content !== 'string') {
+      socket.emit('relay-error', { message: 'Refusing to relay unencrypted message' });
+      return;
+    }
+    socket.to(roomCode).emit('relay-message', { message, encrypted: true, iv });
+    socket.emit('relay-message-sent', { messageId: message.id });
   });
 
-  // Chunked file transfer relay
-  socket.on('relay-file-start', ({ roomCode, fileId, name, size, type, totalChunks }) => {
-    console.log(`Starting file relay "${name}" (${size} bytes, ${totalChunks} chunks) in room ${roomCode}`);
-    socket.to(roomCode).emit('relay-file-start', { fileId, name, size, type, totalChunks });
+  // E2E encrypted chunked file transfer relay
+  socket.on('relay-file-start', ({ roomCode, fileId, encryptedMeta, metaIv, totalChunks }) => {
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
+    if (!fileId || !encryptedMeta || !metaIv || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+      socket.emit('relay-error', { message: 'Refusing to relay unencrypted file metadata' });
+      return;
+    }
+    socket.to(roomCode).emit('relay-file-start', { fileId, encryptedMeta, metaIv, totalChunks });
   });
 
-  socket.on('relay-file-chunk', ({ roomCode, fileId, chunkIndex, totalChunks, data }) => {
-    console.log(`Relaying file chunk ${chunkIndex + 1}/${totalChunks} for ${fileId} in room ${roomCode} (${data.length} bytes)`);
-    socket.to(roomCode).emit('relay-file-chunk', { fileId, chunkIndex, totalChunks, data });
+  socket.on('relay-file-chunk', ({ roomCode, fileId, chunkIndex, totalChunks, data, iv }) => {
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
+    if (!fileId || !iv || typeof data !== 'string' || !Number.isInteger(chunkIndex)) {
+      socket.emit('relay-error', { message: 'Refusing to relay unencrypted file chunk' });
+      return;
+    }
+    socket.to(roomCode).emit('relay-file-chunk', { fileId, chunkIndex, totalChunks, data, iv });
   });
 
-  socket.on('relay-file-complete', ({ roomCode, fileId }) => {
-    console.log(`File transfer complete for ${fileId} in room ${roomCode}`);
-    socket.to(roomCode).emit('relay-file-complete', { fileId });
+  socket.on('relay-file-complete', ({ roomCode, fileId, hash }) => {
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
+    socket.to(roomCode).emit('relay-file-complete', { fileId, hash });
   });
 
-  // Screen share relay
-  socket.on('screen-frame', ({ roomCode, frame }) => {
-    // Forward screen frame to other peer in room
-    socket.to(roomCode).emit('screen-frame', { frame });
+  // E2E encrypted screen share relay
+  socket.on('screen-frame', ({ roomCode, frame, iv }) => {
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
+    if (typeof frame !== 'string' || typeof iv !== 'string' || !iv) return;
+    socket.to(roomCode).emit('screen-frame', { frame, iv });
   });
 
   socket.on('screen-share-start', ({ roomCode }) => {
-    console.log(`Screen share started in room ${roomCode}`);
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
     socket.to(roomCode).emit('screen-share-start');
   });
 
   socket.on('screen-share-stop', ({ roomCode }) => {
-    console.log(`Screen share stopped in room ${roomCode}`);
+    if (!isAuthorizedInRoom(socket, roomCode)) return;
     socket.to(roomCode).emit('screen-share-stop');
   });
 
-  // Presence and heartbeat
-  socket.on('heartbeat', ({ peerId }) => {
-    socket.emit('heartbeat-ack', { 
+  // Presence and heartbeat (with optional clientSentAt for real RTT calculation)
+  socket.on('heartbeat', ({ peerId, clientSentAt }) => {
+    socket.emit('heartbeat-ack', {
       timestamp: Date.now(),
+      clientSentAt: typeof clientSentAt === 'number' ? clientSentAt : null,
       user: socket.user.username,
-      connected: true
+      connected: true,
     });
   });
 
@@ -517,8 +591,8 @@ io.on('connection', (socket) => {
   // Statistics
   socket.on('get-stats', () => {
     socket.emit('stats', {
-      totalConnections,
-      activeRooms,
+      totalConnections: activeSessions.size,
+      activeRooms: rooms.size,
       timestamp: Date.now(),
     });
   });

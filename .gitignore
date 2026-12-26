@@ -40,6 +40,7 @@ coverage/
 
 # User data (clear before committing)
 server/users.json
+server/.jwt_secret
 
 # Misc
 *.bak

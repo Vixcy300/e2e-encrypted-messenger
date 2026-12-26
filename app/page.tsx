@@ -185,11 +185,22 @@ export default function Home() {
         reconnectionAttempts: 5,
       });
 
-      // Connection event handlers
+      // Heartbeat + real latency measurement + live stats
+      const sendHeartbeat = () => {
+        if (socket.connected) {
+          socket.emit('heartbeat', {
+            peerId: useStore.getState().peerId,
+            clientSentAt: Date.now(),
+          });
+          socket.emit('get-stats');
+        }
+      };
+
       socket.on('connect', () => {
         console.log('[Socket] Connected:', socket.id);
         setConnectionState('connected');
-        toast.success('🔐 Connected securely', { id: 'init' });
+        toast.success('Connected to signaling server', { id: 'init' });
+        sendHeartbeat();
       });
 
       socket.on('connect_error', (error) => {
@@ -204,31 +215,38 @@ export default function Home() {
 
       socket.on('disconnect', (reason) => {
         console.log('[Socket] Disconnected:', reason);
+        setConnectionState('disconnected');
         if (reason === 'io server disconnect') {
-          // Server disconnected us, try to reconnect
           socket.connect();
         }
       });
 
-      socket.on('reconnect', (attemptNumber) => {
-        console.log('[Socket] Reconnected after', attemptNumber, 'attempts');
-        toast.success('Reconnected!', { duration: 2000 });
+      socket.on('reconnect', () => {
+        toast.success('Reconnected', { duration: 2000 });
+        sendHeartbeat();
       });
 
       socket.on('reconnect_failed', () => {
         toast.error('Failed to reconnect. Please refresh.', { id: 'init' });
       });
 
-      // Heartbeat mechanism
-      const heartbeatInterval = setInterval(() => {
-        if (socket.connected) {
-          socket.emit('heartbeat', { peerId: useStore.getState().peerId });
-        }
-      }, 30000); // Every 30 seconds
-
       socket.on('heartbeat-ack', (data) => {
-        console.log('[Heartbeat] Acknowledged:', data);
+        if (typeof data?.clientSentAt === 'number') {
+          const rtt = Math.max(0, Date.now() - data.clientSentAt);
+          useStore.getState().setRelayLatencyMs(rtt);
+        }
       });
+
+      socket.on('stats', (data) => {
+        if (typeof data?.activeRooms === 'number' && typeof data?.totalConnections === 'number') {
+          useStore.getState().setServerStats({
+            activeRooms: data.activeRooms,
+            totalConnections: data.totalConnections,
+          });
+        }
+      });
+
+      const heartbeatInterval = setInterval(sendHeartbeat, 10000);
 
       // Store socket in zustand
       useStore.getState().setSocket(socket);
@@ -326,13 +344,9 @@ export default function Home() {
   }
 
   return (
-    <main className="min-h-screen bg-[#1B1C1F]">
+    <main className="min-h-screen bg-[#09090b]">
       {/* Attribution Badge - Always visible */}
       <DisclaimerBadge />
-      
-      {!showDashboard && useStore.getState().roomCode && (
-        <ConnectionStatus username={username} onLogout={handleLogout} />
-      )}
       
       {showDashboard ? (
         <Dashboard onStartChat={handleStartChat} onLogout={handleLogout} />

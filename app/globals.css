@@ -118,21 +118,29 @@
 
 /* Custom modern scrollbar */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  @apply bg-slate-100 dark:bg-slate-800 rounded-full;
+  background: #09090b;
 }
 
 ::-webkit-scrollbar-thumb {
-  @apply bg-gradient-to-b rounded-full hover:opacity-80 transition-all;
-  background: linear-gradient(180deg, #2C6BED 0%, #1851B4 100%);
+  background: #27272a;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: linear-gradient(180deg, #5A8EF5 0%, #2C6BED 100%);
+  background: #27272a;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
 }
 
 /* Mobile touch improvements */

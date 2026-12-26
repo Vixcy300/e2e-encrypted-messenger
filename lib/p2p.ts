@@ -360,10 +360,15 @@ export class P2PConnection {
                 message.data.iv
               );
               message.data.content = decrypted;
+              message.data.encrypted = true;
             } catch (error) {
               console.error('[P2P] Decryption failed:', error);
-              // Use encrypted content as fallback
+              message.data.content = '[Unable to decrypt message]';
+              message.data.encrypted = false;
             }
+          } else if (message.data.encrypted) {
+            message.data.content = '[Encrypted message - key unavailable]';
+            message.data.encrypted = false;
           }
           this.callbacks.onMessage?.(message);
           break;
@@ -408,23 +413,16 @@ export class P2PConnection {
       throw new Error('Connection not established');
     }
 
-    let messageData: any = { content, encrypted: false };
-
-    // Only encrypt if key is available
-    if (this.encryptionKey) {
-      try {
-        const encrypted = await CryptoService.encryptText(content, this.encryptionKey);
-        messageData = {
-          content: encrypted.encrypted,
-          iv: encrypted.iv,
-          encrypted: true,
-        };
-      } catch (error) {
-        console.warn('[P2P] Encryption failed, sending unencrypted:', error);
-      }
-    } else {
-      console.warn('[P2P] Sending message without encryption');
+    if (!this.encryptionKey) {
+      throw new Error('Encryption key not established - refusing to send plaintext');
     }
+
+    const encrypted = await CryptoService.encryptText(content, this.encryptionKey);
+    const messageData = {
+      content: encrypted.encrypted,
+      iv: encrypted.iv,
+      encrypted: true,
+    };
 
     const message: PeerMessage = {
       type: 'text',
@@ -783,6 +781,13 @@ export class P2PConnection {
    */
   isConnected(): boolean {
     return this.state === 'connected' && this.connection?.open === true;
+  }
+
+  /**
+   * Check if an encryption key has been negotiated
+   */
+  hasEncryptionKey(): boolean {
+    return this.encryptionKey !== null;
   }
 
   /**
