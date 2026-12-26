@@ -321,7 +321,7 @@ export function DisclaimerBadge() {
       <button
         type="button"
         onClick={() => setShowPopup(true)}
-        className="fixed bottom-4 left-4 z-50 flex items-center gap-2 px-3 py-1.5 bg-[#111113]/90 hover:bg-zinc-900 backdrop-blur-md border border-white/[0.1] hover:border-white/[0.18] rounded-full text-xs text-zinc-300 hover:text-white shadow-lg shadow-black/40 transition-colors"
+        className="hidden md:flex fixed bottom-4 left-4 z-40 items-center gap-2 px-3 py-1.5 bg-[#111113]/90 hover:bg-zinc-900 backdrop-blur-md border border-white/[0.1] hover:border-white/[0.18] rounded-full text-xs text-zinc-300 hover:text-white shadow-lg shadow-black/40 transition-colors"
       >
         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
         <span className="font-medium">By {AUTHOR.name}</span>

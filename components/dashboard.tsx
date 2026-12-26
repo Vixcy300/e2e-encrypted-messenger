@@ -170,7 +170,7 @@ export function Dashboard({
   const relayConnected = Boolean(socket?.connected);
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-zinc-100">
+    <div className="min-h-[100dvh] bg-[#09090b] text-zinc-100">
       {/* Top Navigation */}
       <nav className="sticky top-0 z-40 bg-[#09090b]/85 backdrop-blur-md border-b border-white/[0.08]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
@@ -508,6 +508,10 @@ export function Dashboard({
             </div>
           </div>
         </div>
+
+        <p className="md:hidden text-center text-[11px] text-zinc-600 mt-8 pb-[env(safe-area-inset-bottom)]">
+          Built by Vignesh
+        </p>
       </div>
 
       {/* Real Settings Modal */}

@@ -9,7 +9,7 @@ import { MessageList } from '@/components/message-list';
 import { FileTransfer } from '@/components/file-transfer';
 import {
   Send, Paperclip, MessageSquare, FolderOpen, Settings, X,
-  Monitor, ArrowLeft, LogOut, ShieldCheck, Copy, Check, Lock, AlertTriangle
+  Monitor, ArrowLeft, LogOut, ShieldCheck, Copy, Check, Lock, AlertTriangle, Maximize2, Minimize2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import toast from 'react-hot-toast';
@@ -37,11 +37,20 @@ export function ChatInterface({
   const [message, setMessage] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [isScreenExpanded, setIsScreenExpanded] = useState(false);
+  const [canShareScreen, setCanShareScreen] = useState(false);
   const [copiedFingerprint, setCopiedFingerprint] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const screenIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const screenCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    setCanShareScreen(
+      typeof navigator !== 'undefined' &&
+        typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+    );
+  }, []);
 
   const {
     activeTab,
@@ -695,7 +704,7 @@ export function ChatInterface({
         : 'Disconnected';
 
   return (
-    <div className="h-screen flex flex-col bg-[#09090b] text-zinc-100 overflow-hidden">
+    <div className="h-[100dvh] flex flex-col bg-[#09090b] text-zinc-100 overflow-hidden overscroll-none">
       {/* Top Bar */}
       <div className="bg-[#111113] border-b border-white/[0.08] px-3 sm:px-5 py-3">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
@@ -763,22 +772,62 @@ export function ChatInterface({
 
       <div className="flex-1 overflow-hidden relative">
         <div className="max-w-4xl mx-auto h-full flex flex-col px-3 sm:px-5">
-          {/* Encrypted Screen Share Overlay */}
+          {/* Encrypted Screen Share Viewer */}
           {screenFrameData && (
-            <div className="fixed top-4 right-4 z-50 bg-[#111113] border border-white/[0.12] rounded-xl p-2 shadow-2xl max-w-[90vw] sm:max-w-lg">
-              <div className="flex items-center justify-between px-1 mb-1.5">
+            <div
+              className={
+                isScreenExpanded
+                  ? 'fixed inset-0 z-50 bg-black/95 flex flex-col p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]'
+                  : 'mt-2 bg-[#111113] border border-white/[0.12] rounded-xl p-2 shrink-0'
+              }
+            >
+              <div className="flex items-center justify-between px-1 mb-1.5 shrink-0">
                 <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
                   <Lock className="w-3 h-3" />
                   Encrypted screen share
                 </span>
-                <button
-                  onClick={() => setScreenFrameData(null)}
-                  className="text-zinc-400 hover:text-white p-1"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsScreenExpanded((v) => !v)}
+                    className="text-zinc-400 hover:text-white p-1.5 rounded-lg hover:bg-zinc-800 transition-colors"
+                    aria-label={isScreenExpanded ? 'Exit fullscreen' : 'Expand screen share'}
+                  >
+                    {isScreenExpanded ? (
+                      <Minimize2 className="w-4 h-4" />
+                    ) : (
+                      <Maximize2 className="w-4 h-4" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsScreenExpanded(false);
+                      setScreenFrameData(null);
+                    }}
+                    className="text-zinc-400 hover:text-white p-1.5 rounded-lg hover:bg-zinc-800 transition-colors"
+                    aria-label="Close screen share"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
-              <canvas ref={screenCanvasRef} className="w-full rounded-lg bg-black" />
+              <div
+                className={
+                  isScreenExpanded
+                    ? 'flex-1 flex items-center justify-center overflow-hidden'
+                    : 'max-h-[32dvh] overflow-hidden rounded-lg bg-black flex items-center justify-center'
+                }
+              >
+                <canvas
+                  ref={screenCanvasRef}
+                  className={
+                    isScreenExpanded
+                      ? 'max-w-full max-h-full object-contain rounded-lg'
+                      : 'max-w-full max-h-[32dvh] object-contain rounded-lg'
+                  }
+                />
+              </div>
             </div>
           )}
 
@@ -956,11 +1005,11 @@ export function ChatInterface({
 
           {/* Input Bar */}
           {activeTab === 'chat' && (
-            <div className="py-3 border-t border-white/[0.06] shrink-0">
+            <div className="pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/[0.06] shrink-0 bg-[#09090b]">
               {isRemoteTyping && (
                 <p className="text-xs text-zinc-400 mb-2">Peer is typing...</p>
               )}
-              <div className="flex gap-2">
+              <div className="flex items-center gap-2">
                 <input
                   type="file"
                   ref={fileInputRef}
@@ -973,26 +1022,32 @@ export function ChatInterface({
                   variant="outline"
                   size="icon"
                   disabled={!hasVerifiedKey}
-                  className="border-white/[0.09] bg-[#111113] text-zinc-300 hover:bg-zinc-800 hover:text-white shrink-0 h-10 w-10 rounded-lg"
+                  className="border-white/[0.09] bg-[#111113] text-zinc-300 hover:bg-zinc-800 hover:text-white shrink-0 h-11 w-11 sm:h-10 sm:w-10 rounded-lg"
                   title="Send encrypted file"
+                  aria-label="Send encrypted file"
                 >
                   <Paperclip className="w-4 h-4" />
                 </Button>
-                <Button
-                  onClick={toggleScreenShare}
-                  variant="outline"
-                  size="icon"
-                  disabled={!hasVerifiedKey}
-                  className={`shrink-0 h-10 w-10 rounded-lg ${
-                    isScreenSharing
-                      ? 'border-red-500/50 bg-red-500/15 text-red-400 hover:bg-red-500/25'
-                      : 'border-white/[0.09] bg-[#111113] text-zinc-300 hover:bg-zinc-800 hover:text-white'
-                  }`}
-                  title={isScreenSharing ? 'Stop screen share' : 'Start encrypted screen share'}
-                >
-                  <Monitor className="w-4 h-4" />
-                </Button>
+                {canShareScreen && (
+                  <Button
+                    onClick={toggleScreenShare}
+                    variant="outline"
+                    size="icon"
+                    disabled={!hasVerifiedKey}
+                    className={`shrink-0 h-11 w-11 sm:h-10 sm:w-10 rounded-lg ${
+                      isScreenSharing
+                        ? 'border-red-500/50 bg-red-500/15 text-red-400 hover:bg-red-500/25'
+                        : 'border-white/[0.09] bg-[#111113] text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                    }`}
+                    title={isScreenSharing ? 'Stop screen share' : 'Start encrypted screen share'}
+                    aria-label={isScreenSharing ? 'Stop screen share' : 'Start encrypted screen share'}
+                  >
+                    <Monitor className="w-4 h-4" />
+                  </Button>
+                )}
                 <Input
+                  id="chat-message-input"
+                  name="message"
                   placeholder={
                     hasVerifiedKey ? 'Write an encrypted message...' : 'Waiting for E2E key exchange...'
                   }
@@ -1000,13 +1055,14 @@ export function ChatInterface({
                   onChange={(e) => setMessage(e.target.value)}
                   onKeyDown={handleKeyPress}
                   disabled={!hasVerifiedKey}
-                  className="bg-[#111113] border-white/[0.09] text-white placeholder:text-zinc-500 focus-visible:ring-1 focus-visible:ring-blue-500/60 focus-visible:border-blue-500/60 focus-visible:ring-offset-0 rounded-lg h-10 text-sm"
+                  className="bg-[#111113] border-white/[0.09] text-white placeholder:text-zinc-500 focus-visible:ring-1 focus-visible:ring-blue-500/60 focus-visible:border-blue-500/60 focus-visible:ring-offset-0 rounded-lg h-11 sm:h-10 text-base sm:text-sm"
                 />
                 <Button
                   onClick={handleSendMessage}
                   disabled={!message.trim() || !hasVerifiedKey}
-                  className="bg-white hover:bg-zinc-200 text-zinc-950 shrink-0 h-10 w-10 rounded-lg disabled:opacity-40"
+                  className="bg-white hover:bg-zinc-200 text-zinc-950 shrink-0 h-11 w-11 sm:h-10 sm:w-10 rounded-lg disabled:opacity-40"
                   size="icon"
+                  aria-label="Send message"
                 >
                   <Send className="w-4 h-4" />
                 </Button>

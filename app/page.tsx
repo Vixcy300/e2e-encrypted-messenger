@@ -357,17 +357,19 @@ export default function Home() {
     );
   }
 
+  const inChat = !showDashboard && Boolean(useStore.getState().roomCode);
+
   return (
-    <main className="min-h-screen bg-[#09090b]">
-      {/* Attribution Badge - Always visible */}
-      <DisclaimerBadge />
+    <main className="min-h-[100dvh] bg-[#09090b]">
+      {/* Attribution Badge - hidden during active chat so it never overlaps controls */}
+      {!inChat && <DisclaimerBadge />}
       
       {showDashboard ? (
         <Dashboard onStartChat={handleStartChat} onLogout={handleLogout} />
-      ) : useStore.getState().roomCode ? (
+      ) : inChat ? (
         <ChatInterface onBackToDashboard={handleBackToDashboard} onLogout={handleLogout} />
       ) : (
-        <WelcomeScreen />
+        <WelcomeScreen onBack={() => setShowDashboard(true)} onLogout={handleLogout} />
       )}
     </main>
   );
