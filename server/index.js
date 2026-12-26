@@ -5,6 +5,7 @@ const { PeerServer } = require('peer');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const validator = require('validator');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
 const cors = require('cors');
@@ -161,6 +162,22 @@ function saveUsers(users) {
   }
 }
 
+// Dummy hash used to mitigate username enumeration timing attacks
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 12);
+
+function hasDangerousInput(value) {
+  if (typeof value !== 'string') return true;
+  if (/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(value)) return true;
+  if (/<\s*script|javascript:|onerror\s*=|onload\s*=/i.test(value)) return true;
+  return false;
+}
+
+function isStrongPassword(password) {
+  if (typeof password !== 'string') return false;
+  if (password.length < 8 || password.length > 128) return false;
+  return /[a-z]/.test(password) && /[A-Z]/.test(password) && /[0-9]/.test(password);
+}
+
 function sanitizeInput(input) {
   if (typeof input !== 'string') return '';
   return input.trim().replace(/[<>"'/\\]/g, '');
@@ -213,13 +230,17 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
     const { username, password, email } = req.body;
 
-    // Validate input
-    if (!username || !password) {
-      return res.status(400).json({ error: 'Username and password are required' });
+    // Validate input types & reject dangerous injection patterns
+    if (!username || !password || hasDangerousInput(username) || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Invalid username or password input' });
     }
 
     const cleanUsername = sanitizeInput(username);
-    const cleanEmail = email ? sanitizeInput(email) : '';
+    const cleanEmail = email ? String(email).trim() : '';
+
+    if (cleanEmail && (hasDangerousInput(cleanEmail) || !validator.isEmail(cleanEmail))) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
 
     // Validate username format
     if (cleanUsername.length < 3 || cleanUsername.length > 20) {
@@ -231,8 +252,10 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     }
 
     // Validate password strength
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({
+        error: 'Password must be 8–128 chars with uppercase, lowercase, and a number',
+      });
     }
 
     // Check if user exists (prototype-pollution safe)
@@ -282,8 +305,12 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
 
-    if (!username || !password) {
+    if (!username || !password || hasDangerousInput(username) || typeof password !== 'string') {
       return res.status(400).json({ error: 'Username and password are required' });
+    }
+
+    if (password.length > 128) {
+      return res.status(400).json({ error: 'Invalid username or password' });
     }
 
     const cleanUsername = sanitizeInput(username);
@@ -295,17 +322,10 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
     }
 
-    // Find user (prototype-pollution safe)
+    // Find user (prototype-pollution safe) and always run bcrypt.compare to prevent timing enumeration
     const user = Object.prototype.hasOwnProperty.call(users, cleanUsername) ? users[cleanUsername] : null;
-    if (!user) {
-      // Record failed attempt
-      failedLogins.set(clientIp, { count: failedAttempts.count + 1, timestamp: Date.now() });
-      return res.status(401).json({ error: 'Invalid username or password' });
-    }
-
-    // Verify password
-    const isValidPassword = await bcrypt.compare(password, user.password);
-    if (!isValidPassword) {
+    const isValidPassword = await bcrypt.compare(password, user ? user.password : DUMMY_PASSWORD_HASH);
+    if (!user || !isValidPassword) {
       failedLogins.set(clientIp, { count: failedAttempts.count + 1, timestamp: Date.now() });
       return res.status(401).json({ error: 'Invalid username or password' });
     }
@@ -389,9 +409,18 @@ io.use((socket, next) => {
   next();
 });
 
+function broadcastStats() {
+  io.emit('stats', {
+    totalConnections: activeSessions.size,
+    activeRooms: rooms.size,
+    timestamp: Date.now(),
+  });
+}
+
 io.on('connection', (socket) => {
   console.log(`Client connected: ${socket.id} (User: ${socket.user.username})`);
   totalConnections++;
+  broadcastStats();
 
   // Create or join room
   socket.on('create-room', ({ roomCode, peerId }) => {
@@ -418,6 +447,7 @@ io.on('connection', (socket) => {
     activeRooms = rooms.size;
 
     socket.emit('room-created', { roomCode, peerId });
+    broadcastStats();
     console.log(`Room created: ${roomCode}`);
   });
 
@@ -505,6 +535,10 @@ io.on('connection', (socket) => {
       socket.emit('relay-error', { message: 'Refusing to relay unencrypted message' });
       return;
     }
+    if (message.content.length > 64 * 1024 || iv.length > 64) {
+      socket.emit('relay-error', { message: 'Message payload exceeds limit' });
+      return;
+    }
     socket.to(roomCode).emit('relay-message', { message, encrypted: true, iv });
     socket.emit('relay-message-sent', { messageId: message.id });
   });
@@ -587,6 +621,7 @@ io.on('connection', (socket) => {
         handleLeaveRoom(socket, roomCode, peerId);
       }
     }
+    broadcastStats();
   });
 
   // Get room info
@@ -634,13 +669,14 @@ function handleLeaveRoom(socket, roomCode, peerId) {
   // Remove room if empty or host left
   if (room.host === peerId || !room.guest) {
     rooms.delete(roomCode);
-    activeRooms--;
+    activeRooms = rooms.size;
     console.log(`Room ${roomCode} deleted`);
   } else {
     // Guest left, keep room for host
     room.guest = null;
     room.guestSocket = null;
   }
+  broadcastStats();
 }
 
 // Periodic cleanup of stale rooms and failed login attempts

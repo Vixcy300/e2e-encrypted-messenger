@@ -110,13 +110,24 @@ export const copyToClipboard = async (text: string): Promise<boolean> => {
   }
 };
 
+export function sanitizeFilename(name: string): string {
+  const cleaned = String(name || 'download')
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  return cleaned.slice(0, 120) || 'download';
+}
+
 export const downloadBlob = (blob: Blob, filename: string): void => {
+  const safeName = sanitizeFilename(filename);
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = safeName;
+  a.rel = 'noopener noreferrer';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 };

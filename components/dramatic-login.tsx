@@ -30,22 +30,58 @@ export function DramaticLogin({ onLogin }: DramaticLoginProps) {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
+  const getPasswordStrength = (pwd: string) => {
+    let score = 0;
+    if (pwd.length >= 8) score++;
+    if (/[a-z]/.test(pwd)) score++;
+    if (/[A-Z]/.test(pwd)) score++;
+    if (/[0-9]/.test(pwd)) score++;
+    if (/[^a-zA-Z0-9]/.test(pwd)) score++;
+    return score;
+  };
+
+  const passwordStrength = getPasswordStrength(password);
+  const strengthLabel =
+    passwordStrength <= 2 ? 'Weak' : passwordStrength === 3 ? 'Fair' : passwordStrength === 4 ? 'Strong' : 'Very strong';
+  const strengthColor =
+    passwordStrength <= 2
+      ? 'bg-red-500'
+      : passwordStrength === 3
+        ? 'bg-amber-400'
+        : passwordStrength === 4
+          ? 'bg-emerald-400'
+          : 'bg-emerald-500';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!username.trim()) {
+    const cleanUsername = username.trim();
+    if (!cleanUsername) {
       toast.error('Please enter a username');
       return;
     }
 
-    if (!password.trim()) {
+    if (!/^[a-zA-Z0-9_-]{3,20}$/.test(cleanUsername)) {
+      toast.error('Username must be 3–20 characters (letters, numbers, _ or -)');
+      return;
+    }
+
+    if (!password) {
       toast.error('Please enter a password');
       return;
     }
 
     if (mode === 'register') {
-      if (password.length < 8) {
-        toast.error('Password must be at least 8 characters');
+      if (password.length < 8 || password.length > 128) {
+        toast.error('Password must be between 8 and 128 characters');
+        return;
+      }
+      if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+        toast.error('Password must include uppercase, lowercase, and a number');
+        return;
+      }
+      if (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+        toast.error('Please enter a valid email address');
         return;
       }
       if (password !== confirmPassword) {
@@ -311,8 +347,10 @@ export function DramaticLogin({ onLogin }: DramaticLoginProps) {
                 </label>
                 <Input
                   id="auth-username"
+                  name="username"
                   type="text"
                   autoComplete="username"
+                  maxLength={20}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="Enter username"
@@ -343,8 +381,10 @@ export function DramaticLogin({ onLogin }: DramaticLoginProps) {
                       </label>
                       <Input
                         id="auth-email"
+                        name="email"
                         type="email"
                         autoComplete="email"
+                        maxLength={120}
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
                         placeholder="you@example.com"
@@ -367,15 +407,17 @@ export function DramaticLogin({ onLogin }: DramaticLoginProps) {
                 <div className="relative">
                   <Input
                     id="auth-password"
+                    name="password"
                     type={showPassword ? 'text' : 'password'}
                     autoComplete={
                       mode === 'login' ? 'current-password' : 'new-password'
                     }
+                    maxLength={128}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder={
                       mode === 'register'
-                        ? 'At least 8 characters'
+                        ? '8+ chars, A-Z, a-z, 0-9'
                         : 'Enter password'
                     }
                     className="h-10 bg-zinc-950/80 border-white/[0.09] text-white placeholder:text-zinc-500 rounded-lg text-sm px-3.5 pr-10 focus-visible:ring-1 focus-visible:ring-blue-500/60 focus-visible:border-blue-500/60 focus-visible:ring-offset-0 transition-colors"
@@ -394,6 +436,23 @@ export function DramaticLogin({ onLogin }: DramaticLoginProps) {
                     )}
                   </button>
                 </div>
+                {mode === 'register' && password.length > 0 && (
+                  <div className="pt-1 space-y-1">
+                    <div className="flex gap-1">
+                      {[1, 2, 3, 4, 5].map((lvl) => (
+                        <div
+                          key={lvl}
+                          className={`h-1 flex-1 rounded-full transition-colors ${
+                            passwordStrength >= lvl ? strengthColor : 'bg-zinc-800'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-zinc-500">
+                      Strength: <span className="text-zinc-300">{strengthLabel}</span>
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Confirm Password (Register only) */}
@@ -416,8 +475,10 @@ export function DramaticLogin({ onLogin }: DramaticLoginProps) {
                       <div className="relative">
                         <Input
                           id="auth-confirm-password"
+                          name="confirmPassword"
                           type={showConfirmPassword ? 'text' : 'password'}
                           autoComplete="new-password"
+                          maxLength={128}
                           value={confirmPassword}
                           onChange={(e) => setConfirmPassword(e.target.value)}
                           placeholder="Repeat password"

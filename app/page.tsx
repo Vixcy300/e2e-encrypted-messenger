@@ -153,12 +153,26 @@ export default function Home() {
   };
 
   const handleBackToDashboard = () => {
-    setShowDashboard(true);
-    // Optionally disconnect
-    if (useStore.getState().p2pConnection) {
-      useStore.getState().p2pConnection?.disconnect();
+    const state = useStore.getState();
+    if (state.socket && state.roomCode) {
+      state.socket.emit('leave-room', { roomCode: state.roomCode, peerId: state.peerId });
     }
-    useStore.getState().reset();
+    if (state.p2pConnection) {
+      state.p2pConnection.disconnect();
+    }
+    // Keep socket & peerId alive so user can start another chat immediately
+    state.setRoomCode('');
+    state.setRoomName('');
+    state.setRemotePeerId('');
+    state.setRelayEncryptionKey(null);
+    state.setKeyFingerprint(null);
+    state.setKeyExchangeState('idle');
+    state.setIsEncrypted(false);
+    state.setTransportMode('none');
+    state.setScreenFrameData(null);
+    state.setRemoteTyping(false);
+    state.setActiveTab('chat');
+    setShowDashboard(true);
   };
 
   const initializeP2P = async (token: string) => {
@@ -246,7 +260,7 @@ export default function Home() {
         }
       });
 
-      const heartbeatInterval = setInterval(sendHeartbeat, 10000);
+      const heartbeatInterval = setInterval(sendHeartbeat, 5000);
 
       // Store socket in zustand
       useStore.getState().setSocket(socket);
