@@ -381,7 +381,7 @@ export function AdvancedLogin({ onLogin }: AdvancedLoginProps) {
       // Shake animation for errors
       if (formRef.current) {
         gsap.to(formRef.current, {
-          x: [-10, 10, -10, 10, 0],
+          keyframes: [{ x: -10 }, { x: 10 }, { x: -10 }, { x: 10 }, { x: 0 }],
           duration: 0.5,
           ease: 'power2.inOut',
         });
@@ -521,7 +521,7 @@ export function AdvancedLogin({ onLogin }: AdvancedLoginProps) {
                     {twoFactorCode.map((digit, index) => (
                       <input
                         key={index}
-                        ref={el => twoFactorRefs.current[index] = el}
+                        ref={(el) => { twoFactorRefs.current[index] = el; }}
                         type="text"
                         inputMode="numeric"
                         maxLength={1}
